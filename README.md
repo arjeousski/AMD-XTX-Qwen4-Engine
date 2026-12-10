@@ -1,5 +1,82 @@
 # AMD-Engine
 
+> **RX 7900 XT derivative.** This branch adapts
+> [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine) — an
+> inference engine for Qwen4-35B-A3B on the RX 7900 XTX (24 GB) — to get it working on the
+> **Radeon RX 7900 XT (20 GiB)**: dynamic MoE VRAM budgeting, a GPU expert cache for the spilled
+> layers, shared KV/MoE pools and ring-ahead prefill streaming. The adaptations and their measured
+> numbers are in the section below; everything after it is the upstream engine's documentation as
+> it stands (its hardware notes describe the XTX build).
+
+## RX 7900 XT (20 GiB) support
+
+Branch `7900xt-moe-cache-streaming` adapts this engine for a 20 GiB Radeon RX 7900 XT (tested headless on Debian 13, kernel 6.12.118, Mesa 26.1.6 RADV, 62 GiB host RAM).
+
+What was added:
+
+- Dynamic MoE VRAM budgeting ([crates/gpu/src/lib.rs](crates/gpu/src/lib.rs), [crates/engine/src/weights.rs](crates/engine/src/weights.rs), [crates/server/src/engine_worker.rs](crates/server/src/engine_worker.rs)): matches `7900` devices, computes the VRAM reserve from KV cache, prefill scratch, a 900 MiB `MoeCache` target, and `DEVICE_KEEP`, keeps `blk.40` (MTP) and the broadest trunk layers in `Heap::Device`, and spills the sparsest MoE layers (`[15, 19, 20, 24]` at 256K `--kv q8 --mmproj` with the serving env; a bare start without `PF_MAX_TOK=2048` runs 1024-token chunks and spills `[19, 20, 24]` instead) to `Heap::Host`.
+- Shared KV-slot and MoE pool ([crates/engine/src/attn/slots.rs](crates/engine/src/attn/slots.rs), [crates/engine/src/moe_cache.rs](crates/engine/src/moe_cache.rs), [crates/engine/src/decode/tier.rs](crates/engine/src/decode/tier.rs)): for `ctx > 65536`, keeps a 64K hot KV ring in VRAM (`840 MiB` at 256K `--kv q8`) plus `4,096` cold-block slots whose `187 MiB` `attn_promote` planes are shared with the tail of `MoeCache::pool`. Short prompts (`≤ 63,488` tokens) use all `581` `MoeCache` slots (`944 MiB`); longer prompts shrink `MoeCache` to `465` slots on demand and restore `581` when returning to a short context.
+- Aged-LFU GPU MoE cache ([crates/engine/src/moe_cache.rs](crates/engine/src/moe_cache.rs), [kernels/inc/mvr_iq4_xs_walk.glsl](kernels/inc/mvr_iq4_xs_walk.glsl), [kernels/inc/mvr_q4_k_walk.glsl](kernels/inc/mvr_q4_k_walk.glsl)): caches hot experts of spilled layers in `Heap::Device` using `Heap::Bar` `u64[256]` pointer tables, CPU-cached `Heap::Host` `ids_bar` readbacks, reusable DMA commands, and per-layer hit/miss counters.
+- Ring-ahead double-buffered prefill streaming ([crates/engine/src/decode/prefill/run.rs](crates/engine/src/decode/prefill/run.rs), [crates/gpu/src/exec.rs](crates/gpu/src/exec.rs)): borrows `MoeCache::pool` as a 2-slot ring during prefill to overlap `dma_queue` host-to-device transfers with `compute_queue` via Vulkan timeline semaphores.
+- Host PLE optimization ([crates/gguf/src/model.rs](crates/gguf/src/model.rs), [crates/model/src/ple.rs](crates/model/src/ple.rs)): 4-thread parallel prefetch of the 11.5 GB n-gram table and zero-allocation `embedding_into` (`0.06–0.10 ms/round`).
+- Opt-in chunked WMMA GDN (`PF_GDN_WMMA=1`, [kernels/pf_gdn_prep.comp](kernels/pf_gdn_prep.comp), [kernels/pf_gdn_scan.comp](kernels/pf_gdn_scan.comp)): ported from `gdn-wmma.cu`; `pf_gdn_delta.comp` remains the default as it is faster and FP32-exact.
+
+- Park/resume fix ([crates/engine/src/spec/session.rs](crates/engine/src/spec/session.rs), [crates/server/src/engine_worker.rs](crates/server/src/engine_worker.rs)): `Session::park_live()` releases live-session GPU state before the session is cleared, so a warm→cold→warm conversation resumes at 95.4 % KV-cache hit instead of re-prefilling from scratch; checkpoint cadence tightened to every 1,024 tokens / 48 slots.
+- Upstream sync (merge of `26bdcce`, the 2026-12-10 upstream commit): fused prefill kernels (mixer up+mix, expert gate+up+SwiGLU) and dense GEMM forms land on this branch; short-prompt prefill +4.6 % and decode +4.7 % here, long128k better across the board. The new kernel parity gates (`hc_upmix`, `i8_gemm`) pass on the XT card.
+- Known behaviour: after a deep prefill the first ~100 decode rounds pay an expert-DMA cold-start storm (~1–1.5 ms/round) while the `MoeCache` LFU warms up (attributed in `bench/results/B8-20261209-212817/NOTES.md`); a pre-warm fix is parked in `7900xt_todo.md`.
+VRAM and host RAM layout at 256K (`--ctx 262144 --kv q8 --mmproj`):
+
+```mermaid
+flowchart TD
+    subgraph VRAM["RX 7900 XT VRAM (20,464 MiB)"]
+        direction LR
+        W["Resident Weights\n17,558 MiB\n36/40 MoE + MTP"]
+        KV["KV 64K Ring\n840 MiB\n11 layers (Q8_0)"]
+        PF["Prefill Scratch\n419 MiB\nShared w/ Vision"]
+        DEC["Decoder + Keep\n264 MiB"]
+        POOL["Shared MoE Pool\n944 MiB"]
+    end
+
+    POOL -->|"≤ 63,488 tok"| SH["581 MoE LFU Slots\n(or 2-slot prefill ring)"]
+    POOL -->|"> 63,488 tok"| DP["465 MoE Slots (~756 MiB)\n+ 4,096 KV Slot Planes (187 MiB)"]
+
+    subgraph HOST["Host RAM (PCIe / Vulkan BDA)"]
+        direction LR
+        HMOE["4 Spilled MoE Layers\n1,664 MiB (L15, 19, 20, 24)"]
+        HKV["Full 256K KV Planes\n2,992 MiB"]
+        HPLE["PLE N-gram + Vision\n11.5 GB + BF16"]
+    end
+
+    HMOE -->|"Miss DMA / Ring"| POOL
+    HKV -->|"attn_promote"| DP
+```
+
+Measured on the 7900 XT (65536 context, `UD-IQ4_XS`, `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1`, `DEVICE_KEEP=64 MiB`):
+
+| Config | KV cache | MoeCache | Prefill (2,005 tokens) | Decode (200 tokens) | Median round |
+| --- | --- | --- | --- | --- | --- |
+| Default (`--kv f16`) | 1,452 MiB | 519 slots (843.4 MiB, 40.5% hit) | 2,801.6 tok/s (715.7 ms) | 182.6 tok/s (cold) | 12.03 ms |
+| `--kv q8 --mmproj` (4 spilled layers) | 792 MiB | ~668 slots (~1,085 MiB, 65% hit) | 2,634.2 tok/s (761.1 ms) | 197.1 tok/s (cold) / 191.8 tok/s (warm, t=0.6) | 11.26 ms / 10.97 ms |
+
+With dynamic VRAM reserve, `--kv q8`, and sparse-layer spill order, 36/40 trunk layers plus `blk.40` stay resident, `ple` on a warm page cache is 7 µs/round, and `--mmproj mmproj-BF16.gguf` streams the vision tower from host memory (0 of its 850 MiB fit on the card at this reserve) using 417 of the prefill scratch's 419 MiB.
+
+Speed with a full context at the serving config (`--ctx 262144 --kv q8 --spec 2 --mmproj`, plus llama-swap's env `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1` — a bare start silently runs 1024-token chunks and is ~3.2× slower at depth; `bench/workloads/long128k.txt` and `long250k.txt`, 512 generated tokens (short: 200), `top_p=0.95, top_k=20, seed=1, cache_prompt=false`, `temp=1.0` (short: 0.6); measured at merged tip `246de67` (upstream `f3db0ee`) on 2026-12-10 with `bench/bench_7900xt.py` — results in `bench/results/7900xt-246de67-*`):
+
+| Workload | Server context | MoeCache | Prefill | Decode | Time to first token |
+| --- | --- | --- | --- | --- | --- |
+| short (1,923 tokens) | 262144 | 581 slots (4 layers) | 3,003.1 tok/s | 186.2 tok/s | 0.7 s |
+| long128k (127,998 tokens) | 131072 | hot ring 64K + 523 shared slots (4 layers) | 2,498.7 tok/s | 213.9 tok/s | 51.3 s |
+| long128k (127,998 tokens) | 262144 | 465 shared slots (4 layers) | 2,358.8 tok/s | 214.0 tok/s | 54.3 s |
+| long250k (249,978 tokens) | 262144 | 465 shared slots (4 layers) | 1,992.1 tok/s | 196.3 tok/s | 125.5 s |
+
+Single-run numbers; decode varies ±2–5 % run-to-run on this box.
+
+## Credits and licence
+
+Upstream engine: [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine). The 7900 XT adaptations also draw on [Theblackcat98/rdna3-qwen4-opt](https://github.com/Theblackcat98/rdna3-qwen4-opt) (dynamic per-layer MoE VRAM budgeting and GPU MoE LRU/LFU caching) and `Avalon` (`moe-ring-ahead.h` and `gdn-wmma.cu`).
+
+---
+
 An inference engine for exactly one model on one GPU family:
 **Qwen4-35B-A3B** (Unsloth `UD-IQ4_XS` GGUF, arch `qwen4exp`) on the **Radeon RX 7900 XTX** (24 GB).
 Rust host, hand-written Vulkan compute kernels (GLSL, RADV), an OpenAI-compatible server.
@@ -56,7 +133,7 @@ history from host memory.
   next to a desktop session. A reset closes your compositor and everything in it. Save your work
   before the first runs.
 - **It needs a 24 GB card.** The weights alone take 19.2 GiB of VRAM and none of them can stay in
-  host memory. Cards with 8, 16 or 20 GB are refused with the amount the engine would need.
+  host memory. Cards with 8, 16 or 20 GB are refused with the amount the engine would need — an upstream limit; this branch's dynamic MoE budgeting is what makes a 20 GiB RX 7900 XT work (see above).
 - **One model file.** Another quantisation or another model is refused when it is opened.
 - **It has only ever run on one machine**: one 7900 XTX, one distribution, one Mesa version.
 
@@ -258,72 +335,6 @@ Steps:
 9. Summarise: versions found, load time, decode speed, anything that differed from the README.
 ```
 
-## RX 7900 XT (20 GiB) support
-
-Branch `7900xt-moe-cache-streaming` adapts this engine for a 20 GiB Radeon RX 7900 XT (tested headless on Debian 13, kernel 6.12.118, Mesa 26.1.6 RADV, 62 GiB host RAM).
-
-What was added:
-
-- Dynamic MoE VRAM budgeting ([crates/gpu/src/lib.rs](crates/gpu/src/lib.rs), [crates/engine/src/weights.rs](crates/engine/src/weights.rs), [crates/server/src/engine_worker.rs](crates/server/src/engine_worker.rs)): matches `7900` devices, computes the VRAM reserve from KV cache, prefill scratch, a 900 MiB `MoeCache` target, and `DEVICE_KEEP`, keeps `blk.40` (MTP) and the broadest trunk layers in `Heap::Device`, and spills the sparsest MoE layers (`[19, 20, 24]` at 256K `--kv q8 --mmproj` post-merge; pre-merge measurements spilled `[15, 19, 20, 24]`, or `[15, 19, 20, 24, 27]` with `--kv f16`) to `Heap::Host`.
-- Shared KV-slot and MoE pool ([crates/engine/src/attn/slots.rs](crates/engine/src/attn/slots.rs), [crates/engine/src/moe_cache.rs](crates/engine/src/moe_cache.rs), [crates/engine/src/decode/tier.rs](crates/engine/src/decode/tier.rs)): for `ctx > 65536`, keeps a 64K hot KV ring in VRAM (`840 MiB` at 256K `--kv q8`) plus `4,096` cold-block slots whose `187 MiB` `attn_promote` planes are shared with the tail of `MoeCache::pool`. Short prompts (`≤ 63,488` tokens) use all `361` `MoeCache` slots (`587 MiB`); longer prompts shrink `MoeCache` to `245` slots on demand and restore `361` when returning to a short context.
-- Aged-LFU GPU MoE cache ([crates/engine/src/moe_cache.rs](crates/engine/src/moe_cache.rs), [kernels/inc/mvr_iq4_xs_walk.glsl](kernels/inc/mvr_iq4_xs_walk.glsl), [kernels/inc/mvr_q4_k_walk.glsl](kernels/inc/mvr_q4_k_walk.glsl)): caches hot experts of spilled layers in `Heap::Device` using `Heap::Bar` `u64[256]` pointer tables, CPU-cached `Heap::Host` `ids_bar` readbacks, reusable DMA commands, and per-layer hit/miss counters.
-- Ring-ahead prefill streaming ([crates/engine/src/decode/prefill/run.rs](crates/engine/src/decode/prefill/run.rs), [crates/gpu/src/exec.rs](crates/gpu/src/exec.rs)): borrows `MoeCache::pool` as a ring-ahead (2 slots normally; 1 at 256K `--kv q8 --mmproj`) during prefill to overlap `dma_queue` host-to-device transfers with `compute_queue` via Vulkan timeline semaphores.
-- Host PLE optimization ([crates/gguf/src/model.rs](crates/gguf/src/model.rs), [crates/model/src/ple.rs](crates/model/src/ple.rs)): 4-thread parallel prefetch of the 11.5 GB n-gram table and zero-allocation `embedding_into` (`0.06–0.10 ms/round`).
-- Opt-in chunked WMMA GDN (`PF_GDN_WMMA=1`, [kernels/pf_gdn_prep.comp](kernels/pf_gdn_prep.comp), [kernels/pf_gdn_scan.comp](kernels/pf_gdn_scan.comp)): ported from `gdn-wmma.cu`; `pf_gdn_delta.comp` remains the default as it is faster and FP32-exact.
-
-- Park/resume fix ([crates/engine/src/spec/session.rs](crates/engine/src/spec/session.rs), [crates/server/src/engine_worker.rs](crates/server/src/engine_worker.rs)): `Session::park_live()` releases live-session GPU state before the session is cleared, so a warm→cold→warm conversation resumes at 95.4 % KV-cache hit instead of re-prefilling from scratch; checkpoint cadence tightened to every 1,024 tokens / 48 slots.
-- Upstream sync (merge of `26bdcce`, the 2026-12-10 upstream commit): fused prefill kernels (mixer up+mix, expert gate+up+SwiGLU) and dense GEMM forms land on this branch; short-prompt prefill +4.6 % and decode +4.7 % here, long128k better across the board. The new kernel parity gates (`hc_upmix`, `i8_gemm`) pass on the XT card.
-- Known behaviour: after a deep prefill the first ~100 decode rounds pay an expert-DMA cold-start storm (~1–1.5 ms/round) while the `MoeCache` LFU warms up (attributed in `bench/results/B8-20261209-212817/NOTES.md`); a pre-warm fix is parked in `7900xt_todo.md`.
-VRAM and host RAM layout at 256K (`--ctx 262144 --kv q8 --mmproj`):
-
-```mermaid
-flowchart TD
-    subgraph VRAM["RX 7900 XT VRAM (20,464 MiB)"]
-        direction LR
-        W["Resident Weights\n17,974 MiB\n37/40 MoE + MTP"]
-        KV["KV 64K Ring\n840 MiB\n11 layers (Q8_0)"]
-        PF["Prefill Scratch\n232 MiB\nShared w/ Vision"]
-        DEC["Decoder + Keep\n256 MiB"]
-        POOL["Shared MoE Pool\n587 MiB"]
-    end
-
-    POOL -->|"≤ 63,488 tok"| SH["361 MoE LFU Slots\n(or 1-slot prefill ring)"]
-    POOL -->|"> 63,488 tok"| DP["245 MoE Slots (~398 MiB)\n+ 4,096 KV Slot Planes (187 MiB)"]
-
-    subgraph HOST["Host RAM (PCIe / Vulkan BDA)"]
-        direction LR
-        HMOE["4 Spilled MoE Layers\n1,664 MiB (L15, 19, 20, 24)"]
-        HKV["Full 256K KV Planes\n2,992 MiB"]
-        HPLE["PLE N-gram + Vision\n11.5 GB + BF16"]
-    end
-
-    HMOE -->|"Miss DMA / Ring"| POOL
-    HKV -->|"attn_promote"| DP
-```
-
-Measured on the 7900 XT (65536 context, `UD-IQ4_XS`, `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1`, `DEVICE_KEEP=64 MiB`):
-
-| Config | KV cache | MoeCache | Prefill (2,005 tokens) | Decode (200 tokens) | Median round |
-| --- | --- | --- | --- | --- | --- |
-| Default (`--kv f16`) | 1,452 MiB | 519 slots (843.4 MiB, 40.5% hit) | 2,801.6 tok/s (715.7 ms) | 182.6 tok/s (cold) | 12.03 ms |
-| `--kv q8 --mmproj` (4 spilled layers) | 792 MiB | ~668 slots (~1,085 MiB, 65% hit) | 2,634.2 tok/s (761.1 ms) | 197.1 tok/s (cold) / 191.8 tok/s (warm, t=0.6) | 11.26 ms / 10.97 ms |
-
-With dynamic VRAM reserve, `--kv q8`, and sparse-layer spill order, 37/40 trunk layers plus `blk.40` stay resident post-merge, `ple` on a warm page cache is 7 µs/round, and `--mmproj mmproj-BF16.gguf` streams the vision tower from host memory (0 of its 850 MiB fit on the card at this reserve) using 229 of the prefill scratch's 232 MiB.
-
-Speed with a full context at the serving config (`--ctx 262144 --kv q8 --spec 2 --mmproj`; `bench/workloads/long128k.txt` and `long250k.txt`, 512 generated tokens, `temp=1.0, top_p=0.95, top_k=20, seed=1, cache_prompt=false`; post-merge tip `58897be`, except the 131072 row measured pre-merge at `8adbda1` — hot-ring config unchanged):
-
-| Workload | Server context | MoeCache | Prefill | Decode | Time to first token |
-| --- | --- | --- | --- | --- | --- |
-| short (1,923 tokens) | 262144 | 361 slots (3 layers) | 3,254.6 tok/s | 181.2 tok/s | 0.6 s |
-| long128k (127,998 tokens) | 131072 | hot ring 64K + 4,096 slots (4 layers) | 2,434.6 tok/s | 196.6 tok/s | 52.6 s |
-| long128k (127,998 tokens) | 262144 | 245 shared slots (3 layers) | 2,367.8 tok/s | 199.2 tok/s | 54.1 s |
-| long250k (249,978 tokens) | 262144 | 245 shared slots (3 layers) | 1,734.0 tok/s | 184.1 tok/s | 144.2 s |
-
-Single-run numbers; decode varies ±2–5 % run-to-run on this box.
-
-## Credits and licence
-
-Upstream engine: [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine). The 7900 XT adaptations also draw on [Theblackcat98/rdna3-qwen4-opt](https://github.com/Theblackcat98/rdna3-qwen4-opt) (dynamic per-layer MoE VRAM budgeting and GPU MoE LRU/LFU caching) and `Avalon` (`moe-ring-ahead.h` and `gdn-wmma.cu`).
 </details>
 
 ## Benchmark
