@@ -27,6 +27,7 @@ High-level log of every XT probe; detail and method notes live in the entries be
 - **XT17** post-merge re-baseline: **no regressions** (long decode 206.9±2.1 vs old 206.8±0.9); upstream's prefill/depth-3 claims don't materialize on this card/payloads; novel decode possibly +3% (old side n=1, parked).
 - **XT18** README serving-table refresh: long128k decode 214 tok/s, long250k prefill 1,992 tok/s / TTFT 125.5 s; README restructured to lead with the XT derivative work + new `7900xt.md` (committed `20b5bf7`, `83c8ad5`).
 - **XT23** post-merge re-runs: spill-set A/B still **TIE** at n=6 on the merged binary (long static 199.7±5.0 vs alt1 204.3±6.6 tok/s, p>0.2; misses/DMA/acceptance identical) → **KEEP {15,19,20,24} confirmed**. Depth-3 tool-call **verified positive**: a real tools request runs 221.7 vs 177.2 tok/s with `--no-call-margins` (+25%, same 52 tokens in 39 vs 48 call rounds) — the old prose "toolcall" payload never triggered Region::Call (no tools array), which is why the feature looked untestable.
+- **XT25** post-merge verification at `0817716`: README bench re-run — long decode flat/+1.4%, short −5.8 % single-run (noise band), **no regressions**; GPU ignored tests (load, attn_score_mm, attn_sparse) pass; **first-ever CPU parity run on this box** — modes B/C pass on all 5 workloads (argmax identical to llama.cpp CPU), strict mode A fails chat/code/long with no possible upstream baseline (hybrid-layout model); `PARK_BUDGET` became a `PARK_BUDGET_GIB` env knob (default 4 = upstream, box yaml sets 10) and upstream's `room` test is budget-relative.
 
 ## Open
 
@@ -381,3 +382,35 @@ High-level log of every XT probe; detail and method notes live in the entries be
     echo (assistant tool-call turn + results sent back) works end-to-end: turn 2 answered normally
     (131.8 tok/s, n=120). **Verdict: positive — the serving default already enables it; real
     tool-call traffic gains ~+25% on this card.**
+
+- XT25 post-merge verification (2026-12-10, `0817716`; artifacts `/tmp/xt25-*`,
+  `bench/results/7900xt-0817716-*postmerge2*`):
+  * README bench at the current tip: short 2,999.4 prefill / 175.4 decode (−5.8 % vs XT18,
+    single run), long128k@262144 2,356.9/217.1 (+1.4 %), long250k 1,992.9/197.4 (+0.6 %),
+    long128k@131072 2,493.8/208.4 (−2.6 %, noise band) → **no regressions from `1e000ac`**.
+  * GPU ignored tests pass: `load`, `attn_score_mm`, `attn_sparse` (the latter two relevant to
+    upstream's new `attn_score_win` beyond-shallow-limit default).
+  * CPU parity (`reference_matches_llama_cpp_cpu`) run **for the first time on this box**: no
+    reference build existed; `~/llama.cpp` lacks the qwen4 pre-tokenizer — `~/llama.cpp-mainline`
+    has it → symlinked as `~/llama.cpp-qwen4/build-ref`, `tensor-dump` built with g++ (no clang++
+    on the box). Result: **B (f32+forced) and C (f32 free-run) pass on all 5 workloads** (KL tiny;
+    argmax identical to llama.cpp CPU, incl. the 182-token long). A (strict quant-emulation:
+    topk==0, kl<1e-9) fails chat/code/long (eos/cjk pass); upstream **cannot run this test against
+    this model at all** (hybrid BF16 n-gram layout; stock census expects 24 BF16 + 1 IQ4_NL, the
+    model has 25 BF16), so there is no baseline — A's thresholds were likely calibrated against a
+    different llama.cpp build. Open item, not a demonstrated XT regression.
+  * Merge health: upstream's `spec::session::tests::room` failed — a **semantic conflict** with our
+    PARK_BUDGET 4→10 GiB (XT tuning) vs the test's hardcoded 4 GiB eviction semantics. Fixed two
+    ways: the test is now budget-relative, and the budget itself became a `PARK_BUDGET_GIB` env
+    knob (`park_budget()`, OnceLock like `pf_max`, default 4 = upstream value; the box's
+    llama-swap yaml sets 10, backup `/tmp/llama-swap.yaml.bak-xt25`). Tests pass at both budgets.
+    **Serving fidelity: future probes must export `PARK_BUDGET_GIB=10`.**
+  * `check.sh` on the committed state fails on **pre-existing XT-branch debt** (not from the
+    merge): lint-lines 4 files over 400 (weights 510, engine_worker 477, exec 418, generate 406;
+    upstream 358/365/228/400), fmt diffs in 9 files (upstream verified fmt-clean via worktree),
+    clippy `type_complexity` at `step.rs:226` (XT code). Cleanup is entangled with the WIP-knob
+    keep/drop decision (5 of the 9 fmt-dirty files carry WIP changes).
+  * Ops lesson: sharing `CARGO_TARGET_DIR` between the main tree and an `origin/master` worktree
+    corrupted cargo's fingerprint state (phantom E0425 "cannot find function" errors for functions
+    that exist in source, after the worktree build); fixed with a full `cargo clean` + rebuild.
+    Worktrees get their own target dir.

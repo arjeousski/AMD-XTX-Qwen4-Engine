@@ -18,6 +18,7 @@ What was added, at a glance:
 - **GPU expert cache for the spilled layers** (aged LFU) plus a shared KV/MoE slot pool with a 64K hot KV ring, keeping long contexts fast.
 - **Ring-ahead prefill streaming** — overlaps host-to-device weight DMA with compute during prefill.
 - **Host PLE prefetch** and an opt-in chunked WMMA GDN path.
+- **Hybrid n-gram model layout** — the served UD-IQ4_XS file carries its 11.5 GB per-layer token-embedding (PLE) table in BF16 instead of IQ4_NL; the tensor census accepts both stock and hybrid layouts, so this branch loads a file stock builds refuse.
 
 Technical detail — the file-level changes, the VRAM/host layout diagram and the 65536-context KV-format comparison — lives in **[7900xt.md](7900xt.md)**.
 
