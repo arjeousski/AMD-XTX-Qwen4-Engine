@@ -62,10 +62,20 @@ impl Shelved {
 /// 12.7 KB per token; a prefill chunk decodes about 2,400 tokens per second).
 pub(super) const SWAP_MIN: usize = 1024;
 
-// Includes parked token IDs, checkpoint buffers and the packed attention caches (of a handed-over
-// sequence the pooled keys); not the host blocks of a handed-over sequence, of which the shelf
-// holds one set.
-const PARK_BUDGET: u64 = 10 << 30;
+// Host-byte budget of the session shelf. Includes parked token IDs, checkpoint buffers and the
+// packed attention caches (of a handed-over sequence the pooled keys); not the host blocks of a
+// handed-over sequence, of which the shelf holds one set. `PARK_BUDGET_GIB` overrides the default
+// (4 GiB, the upstream value) on machines with host RAM to spare; read once, like `pf_max`.
+fn park_budget() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let g = std::env::var("PARK_BUDGET_GIB")
+            .ok()
+            .map_or(4u64, |v| v.parse().expect("PARK_BUDGET_GIB"));
+        assert!((1..=64).contains(&g), "PARK_BUDGET_GIB = {g}");
+        g << 30
+    })
+}
 
 impl Session {
     /// Makes room on the shelf for the first `len` positions of the live sequence, which
@@ -200,7 +210,7 @@ fn victims(
     handed: bool,
 ) -> Option<Vec<usize>> {
     let kept = shelf.iter().position(|s| Some(s.used) == keep);
-    if bytes + kept.map_or(0, |i| shelf[i].bytes) > PARK_BUDGET {
+    if bytes + kept.map_or(0, |i| shelf[i].bytes) > park_budget() {
         return None;
     }
     let mut gone = Vec::new();
@@ -216,7 +226,7 @@ fn victims(
     loop {
         let left = (0..shelf.len()).filter(|i| !gone.contains(i));
         let held: u64 = left.clone().map(|i| shelf[i].bytes).sum();
-        if held + bytes <= PARK_BUDGET && left.clone().count() < cap {
+        if held + bytes <= park_budget() && left.clone().count() < cap {
             break;
         }
         let i = left
@@ -292,13 +302,16 @@ mod tests {
             victims(&shelf, 3, 1 << 30, Some(3), true, false),
             Some(vec![0])
         );
-        // the byte budget (4 GiB): two go for 3 GiB, the kept one is not among them
+        // the byte budget: a request of all but the kept entry's bytes sends two entries; the kept one is not among them
         assert_eq!(
-            victims(&shelf, 3, 3 << 30, Some(2), true, false),
+            victims(&shelf, 3, park_budget() - (1 << 30), Some(2), true, false),
             Some(vec![0, 2])
         );
         // no room beside the kept one: nothing goes
-        assert_eq!(victims(&shelf, 3, 4 << 30, Some(2), true, false), None);
+        assert_eq!(
+            victims(&shelf, 3, park_budget(), Some(2), true, false),
+            None
+        );
         assert_eq!(victims(&shelf[..1], 1, 1 << 30, Some(1), true, false), None);
         assert_eq!(
             victims(&shelf[..1], 1, 1 << 30, Some(1), false, false),
