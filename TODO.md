@@ -241,10 +241,13 @@ benchmarks or memory spill.
   `sudo systemctl enable --now ~/AMD-Engine/tools/devcoredump-saver.service` first. User's decision whether
   to pursue; until then that test stays console-only. Related: Resizable BAR in the UEFI would lift the
   1 GiB host-visible heap.
-- [ ] L11 `host` `logprobs`, `/v1/completions`, `/props` — only if the Qwen Code session (G2) asks for them.
+- [x] L11 `host` `logprobs`, `/v1/completions`, `/props` — only if the Qwen Code session (G2) asks for them.
   G2's first session (2026-12-08, read-only task) did not: its 125 logged requests are 124 ×
   `/v1/chat/completions` and 1 × `/v1/models` (`bench/results/G2-20261208/requests.jsonl`). Stays open
   until G2's session with edits and shell commands has run; nothing to build before that.
+  **Closed 2026-12-09, nothing built:** that session (G2, `bench/results/G2c-20261209/requests.jsonl`,
+  Qwen Code 0.29.5 in `--approval-mode yolo`, edits, shell commands, one compaction) sent 61 ×
+  `/v1/chat/completions` and 1 × `/v1/models`, no `logprobs` field. Reopen when a client asks.
 - [x] L12 `host` → `card` The allocation guard of `Gpu::buffer` (`DEVICE_KEEP`) does not stop an overcommit:
   radv's budget rises with the process's own use and its "free" never fell below 0.82 GiB while the probe of
   L6 put 0.9 GiB into GTT (`bench/results/L6-20261207/hog.log`: VRAM stuck at 23.886 GiB, budget 1.06 →
@@ -1609,6 +1612,35 @@ K4 first only for deep contexts.**
   experiment kernel and `--test int8dot` stay in the tree; nothing in the engine uses them. Not looked at: the routed
   gate / up (75 % of its body is the codebook, P1), the dense kernels (memory-bound at one column, K6).
 
+- [x] K11 `host` → `card` The routed expert mat-vecs with their weight loads ahead (F28, 2026-12-09:
+  a capture of `mvr_iq4_xs` and `mvr_q4_k` alone, `--test trace_chain mvr_chain`, one layer, read cold):
+  50–65 % of a wave slot's time is one wait per block of a row — two or three `global_load`, then
+  `s_waitcnt` for exactly those, ≈ 1.2–1.5 µs each — and 13–32 % of the slots are empty. The remedy of
+  F25 (prefill expert GEMMs: −25 %, +8 % cold prefill): issue the next block's loads before the present
+  block's arithmetic, with no load under a branch whose registers are copied at the join. Exact, so the
+  gates are the bit comparisons (`mvr_forms_same_bits`, `window_own`), then the window and the endpoint.
+  What it can return is open: these weights have to be read in any case (0.55 GB per column and
+  token), and how much of the wait is latency and how much is traffic the capture does not say. Measure
+  in `mvr_chain` first (1 and 3 columns), as F25 did in `exp_chain`.
+  **Built and measured 2026-12-10 (`bench/results/K11-20261210/`, 0 kernel amdgpu lines): bit-identical
+  and no gain — not adopted, `MVR_AHEAD` stays 0.** `inc/mvr_iq4_xs_walk.glsl`, `inc/mvr_q4_k_walk.glsl`,
+  spec constant `AHEAD` (0 = the form before, unchanged in its instruction count: 346 / 326): the weights
+  of 2 or 4 rows of a stream are loaded together (a row past the end from the matrix's last row, so no
+  load stands under a branch), then the rows are computed; the compiled code issues 8 loads before its
+  first wait. 96 VGPRs at one column as before, 120–144 at three (12 or 10 waves per SIMD against 16).
+  `mvr_chain`, median µs per layer, two passes, the outputs' hash equal in every form:
+
+  | | gate + up, 1 column | gate + up, 3 columns | down, 1 column | down, 3 columns |
+  | --- | --- | --- | --- | --- |
+  | AHEAD 0 (four runs) | 10.6–10.7 | 27.8–28.0 | 5.6 | 13.2–13.3 |
+  | AHEAD 2 | 11.1, 11.1 | 27.2, 27.2 | 5.7, 5.7 | 13.2, 13.2 |
+  | AHEAD 4 | 11.2, 11.2 | 27.8, 27.7 | 5.6, 5.6 | 12.9, 13.0 |
+
+  +4 % at one column, −2.5 % at best at three: the wait F28 saw is the weights arriving, not a latency
+  that overlapping hides — these kernels read their matrix once and are done. **What the capture does
+  and does not say:** a wait on loads is a candidate, not a gain; F25's tiles were small and re-read
+  per k-step (latency), these are the kernel's whole input (traffic). (The untraced timings of F28's run,
+  23.0 / 65.7 µs for the same chains, were the disturbed ones.)
 ## P — Outside proposal of 2026-12-08: compiler, megakernel, own driver
 
 A proposal to go below the engine (an AI kernel compiler and autotuner, a weight-major MoE megakernel,
@@ -2032,7 +2064,7 @@ Q8 also closes lossless compression (zstd −19 saves 3.3–5.9 % of a Q8_0 plan
   at 128K, ≥ 217 with every cell cold: **go**. The ring (T2) is enough for 262144; the slot map (T3)
   is worth ≈ 3 % there and ≈ 7 % at 524288. What decides the speed above 131072 is the score scan
   (Q6 / Q7), not the cold cells.
-- [ ] T2 `host` `card` Recency tier. `AttnCache` with `hot` and the host buffer, `bytes()` split by heap
+- [x] T2 `host` `card` Recency tier. `AttnCache` with `hot` and the host buffer, `bytes()` split by heap
   (`decode/build.rs`, `decode/memory.rs`, `tests/memory.rs` plan rows for 262144 / 524288); kernel forms
   of `attn_sparse`, `attn_prep` (ring write) and `pf_attn_q8` used only when the context exceeds `hot`;
   mirror copies in `attn/record.rs` and `decode/prefill/attn.rs`; ring refill on restore (`ckpt.rs`);
@@ -2085,6 +2117,27 @@ Q8 also closes lossless compression (zstd −19 saves 3.3–5.9 % of a Q8_0 plan
   2026-12-08, later: the Qwen Code session past 131072 has run (G2: 124 requests up to 219,960
   tokens, nothing broke; managed memory is off, so no park / unpark happened). **What keeps this box
   open is `spec_equals_plain` with `KV_HOT` alone, a console run (the user's, as L10).**
+  **Closed 2026-12-09 20:41–20:55: `spec_equals_plain` on the tiered cache, 2 of 2 parts pass, from
+  the desktop on the user's explicit choice (not the console; `bench/results/T2-desktop-20261209/`,
+  `run.sh`, `test.log`, `verdict.txt`; desktop of 1,882 MiB, level `auto`, 0 kernel amdgpu lines,
+  tree 0a051dd + the test change below).** The test's own prompts (`reason` 407, `copy` 1,307 tokens)
+  stay below the shallow limit of a ring of 4,096 (2,048 cells): with `KV_HOT` alone it would have
+  run the plain kernels and passed without a cold cell. `SPEC_PROMPTS=name@n` now takes the first n
+  characters of a prompt file, and the test refuses a tiered run whose prompt fits the ring.
+  Run: 65536, Q8_0, ring of 4,096 cells, `long@20000` = 5,406 prompt tokens (past the ring, ≈ 3,300
+  cells in host memory only, every run cuts the sequence back to 0), 192 tokens per run.
+  **A, with 2,048 slots (T3's ungated form), 567 s:** greedy, sampled and penalties × depth 1–3 ×
+  forced rejection × MTP only / suffix 3 = 36 speculative runs, each equal to plain decoding on the
+  same cache, the drafts equal to the reference pass; 236 suffix rounds in the 18 suffix runs, the 6
+  cancellation cases (kept tokens = plain, retry reuses 5,416 of 5,417 … 5,421 of 5,422 positions).
+  **B, without slots (this box's form), 290 s:** MTP only, 18 speculative runs, all equal. A and B
+  print the same rounds and acceptances line for line (slots change no token); plain decode at this
+  depth 5.40 ms per token with slots, 5.75–5.81 without.
+  What this run shows is speculation = plain *on* the tiered cache; that the tiered cache equals the
+  untiered engine bit for bit is `tier_equals_plain` / `slots_equal_plain` (above and T3). The same
+  prompt was not run untiered here. `tools/console-repro.sh` now passes `KV_*`, takes `SPEC_TIMEOUT`
+  and logs the commit; `bench/results/T2-console-20261209/run.sh` is the same pair for a text console
+  (not used). Desktop tally of this test: 3 resets in 9 runs (L10 / section X).
 - [x] T3 `card` Only if T0 / T2 say cold reads cost too much: a slot map per cache (`u32[ctx / 4]`) for
   blocks kept on the card by use, not by age; a miss still reads host memory; `attn_sparse` logs missed
   blocks and the host promotes them between tokens (HiSparse; start at 2× the selection).
@@ -2166,6 +2219,7 @@ Q8 also closes lossless compression (zstd −19 saves 3.3–5.9 % of a Q8_0 plan
   either way.
   **Not gated:** F16 cells with slots (the F16 half of `tier_equals_plain` did not fit beside the
   desktop; serving is Q8_0 and the F16 configuration is untiered), `spec_equals_plain` (console).
+  2026-12-09 evening: `spec_equals_plain` with 2,048 slots on a ring of 4,096 passes (T2, part A).
   **What the run cost on the way** (`run-1.log` … `run-4.log`): four stops on card memory beside a
   desktop of 2.0 GiB, none in the slot cache — the F16 plain decoder at 65536; the prefill scratch
   for chunks of 1,024 tokens at 262144 (15 MiB over); and twice the second decoder of
@@ -2232,7 +2286,7 @@ Q8 also closes lossless compression (zstd −19 saves 3.3–5.9 % of a Q8_0 plan
   **T4 closed on this:** decode, prefill and memory at 128K and 250K through the endpoint, the
   needles to 250K, the kernels at 200K and 248K. Not done and not planned here: 500K (the route
   serves 262144), a llama.cpp CPU reference at depth.
-- [ ] T5 `host` Sessions longer than `hot`: park by handing over the host buffer, unpark by a ring
+- [x] T5 `host` Sessions longer than `hot`: park by handing over the host buffer, unpark by a ring
   refill; `PARK_BUDGET` for such sequences; Qwen Code's memory side query (leaves the live sequence every
   turn, B3) must cost a ring refill only.
   2026-12-08: read, not built. Today a tiered `park` copies the cells host → host (`decode/ckpt.rs`:
@@ -2242,6 +2296,65 @@ Q8 also closes lossless compression (zstd −19 saves 3.3–5.9 % of a Q8_0 plan
   (`rerecord_all` after it). Nothing parks in the user's sessions since managed memory is off (G2: 124
   requests, one conversation), so there is no workload to time it on: build it when a session parks
   a sequence longer than `hot` again.
+  **Built 2026-12-10 on the user's word; card run below**
+  (`decode/ckpt.rs`: `park_for`, `park_handed`, `unpark_prefix`, `restore_from`; `decode/tier.rs`;
+  `spec/session.rs`, `spec/resume.rs`; no kernel touched).
+  - **Park** of a sequence longer than the ring (`Decoder::parks_handed`): the last cells are mirrored
+    (`tier_sync`), the pooled keys are copied (64 B per token and cache), and the parked sequence takes
+    the decoder's host blocks along. The decoder goes on with the spare blocks, new ones (budget
+    check, `OutOfBudget` leaves everything as it was) or — `park_for` — those of the sequence that
+    `unpark` brings back next, so a swap of two long sequences needs no third set. The caches get the
+    new addresses and every recording is dropped (`rerecord_all`).
+  - **Unpark**: the parked blocks take the decoder's place, the decoder's become the spare set, the
+    pooled keys are copied back; the cells come back through the ring refill `tier_before` already
+    makes (`tier_replaced`). Nothing else is copied.
+  - **A request that leaves the live sequence inside it** (`restore_from` after such a park): the cells
+    of the kept prefix are copied host → host into the decoder's new blocks — the prefix, not the
+    sequence.
+  - Sequences up to the ring's length park by the copy as before (a handed-over one holds whole
+    planes whatever its length: 2,992 MiB for the 11 caches at 262144).
+  - **`PARK_BUDGET`** (4 GiB) counts copies, pooled keys, checkpoints and tokens as before, not the
+    host blocks of a handed-over sequence. Instead the shelf holds one handed-over sequence at most
+    (`make_room` drops an older one; its blocks are the spare ones the park then uses), so the engine
+    has two sets of host blocks at most: 2,992 MiB more host memory at 262144 from the first such
+    park on, kept as the spare set while nothing is parked (`Decoder::host_spare_drop` frees it;
+    nothing calls it yet). Before this a 200K sequence with 24 checkpoints was 2.4 GiB of cells +
+    1.6 GiB of checkpoints: over the budget, so it would not have been parked at all.
+  - Off the card: the tier's model test (`decode::tier::tests`) hands over at random lengths, goes on
+    from a prefix or from 0 and brings the sequence back — every cell a kernel reads is the
+    sequence's (ring 4,096: 94 handovers, 42 with a prefix; ring 8,192: 79 / 40); clippy and the
+    workspace check are clean.
+  **Card run 2026-12-10 00:56–01:15 (desktop of ≈ 2.06 GiB, level `high`, 1,150 s, 0 kernel amdgpu
+  lines; `bench/results/T5-20261210/run.sh`, `run.log`).** Gates, all passed:
+  - `handed_sessions` (ring of 4,096 at 65536, Q8_0; sequences of 4.5–4.8K tokens): seven requests,
+    each equal to a fresh run over its prompt — first logits bit for bit, tokens, drafts — parked /
+    unparked as scripted: B1 hands A over onto new blocks (15.8 ms for 748 MiB of blocks; 172 ms in
+    the run before, whose blocks were new to the process), A2 swaps A and B without a third set
+    (6.4 ms), S1 drops B and hands A over onto B's blocks (6.2 ms), A3 brings A back (0.5 ms), E1
+    leaves A at 3,000 and starts from its checkpoint at 2,560 (prefix copied host → host, 3.9 ms),
+    A4 swaps again (4.0 ms). Never more than two sets of host blocks.
+  - `tier_equals_plain`, whose scenario now parks twice and goes on inside the parked sequence
+    (`restore_from`): rings of 4,096 (handed over) and 8,192 (copied) = the plain cache on 146 rows,
+    without slots and with 2,048; F16 cells not run (`TIER_Q8_ONLY`, as before).
+    `shallow_equals_ring` at 262144 (146 rows); `two_turns` and `slots` on a ring of 8,192 with
+    2,048 slots; `slots` untiered (Q8_0).
+  **At depth** (`handed_depth`: 262144, ring of 106,496, long250k to 200,000 tokens in 89.6 s with
+  chunks of 512; the step at 200,000 after each unpark gives the logits of the step before the park):
+
+  | | first park (new blocks) | second park (spare blocks) |
+  | --- | --- | --- |
+  | park | 499.7 ms | 14.5 ms |
+  | unpark + restore | 7.7 ms | 7.7 ms |
+  | first step after it (ring refill, ≈ 1.2 GiB host → card) | 46.3 ms | 46.2 ms |
+
+  A plain step there is 6.6 ms, a restore + step in place 9.2 ms. A parked sequence of 200,000 tokens
+  holds 197 MiB (pooled keys and its checkpoint) beside the 2,992 MiB of host blocks; the process
+  holds 6,181 MiB of host memory from the first park on (2,992 before), which the host heap granted
+  beside `HOST_KEEP`. So a side query that leaves a 200K conversation and comes back costs ≈ 70 ms
+  (14.5 + 7.7 + 46) once the second set exists, and half a second the first time. The copy form
+  was never timed at this depth (it was over the budget there, see above).
+  **Not done:** a real Qwen Code session with managed memory on (it is off in the user's settings,
+  so nothing parks in practice); F16 cells; freeing the spare set while nothing is parked.
 
 1,048,576 is no box: after T4, with the measured score scan (64 MiB of keys per layer and column there).
 
@@ -2252,17 +2365,17 @@ by giving the engine less to do: smaller append-only tool results, a typed CPU m
 effort per turn, a telemetry fix, and three research pointers. Nothing in it was run on the card; its
 local numbers are recalculated from G2's request log (W1 repeats that). The measure is wall time per
 correctly completed task. Do not re-propose the rows marked "not pursued" without a new measurement.
-None of the eleven cited papers was read yet (W2).
+The eleven cited papers exist and carry the cited figures (W2, which lists what differs).
 
 | Proposal item | What the records say | Verdict |
 | --- | --- | --- |
 | The G2 proxy loses `timings` | confirmed by reading: `bench/results/G2-20261208/proxy.py:89-91` takes one event that has `timings` or `usage`; the server sends `timings` on the finish chunk and `usage` on a chunk of its own after it (`crates/server/src/api/chat.rs:306-314`). G2's sentence "Streamed replies carry `usage` but no `timings`" is wrong about the server | W1 |
 | G2 table (14.48M logical / 14.00M cached prompt tokens, 482,651 fresh, 168,463 of them and 66.1 s on the two requests after a clearing, 38,969 tokens in the five longest replies) | G2 has 66 of 446 s and 87,282 + 81,181 tokens; the other figures are not on record | W1 recomputes |
-| Compact first tool results, full result behind an id | the tools are Qwen Code's own; size clearing is already off (threshold −1, G2); G2's log holds no message text, so the share of tool output in the fresh tokens is unknown | W3, mechanism and share first |
-| Typed CPU math tool | G2 contains no arithmetic; no fixture set exists; the report's break-even: avoided decode tokens / decode rate > CPU time + turn overhead + extra fresh tokens / prefill rate | W4, share first |
-| Reasoning effort per turn | the API has Off / Low / High / XHigh (`crates/template/src/lib.rs:13`, `crates/server/src/api/prepare.rs:53`), forced calls only without thinking (`prepare.rs:127`); Qwen Code sends one effort per session; the log does not separate reasoning tokens | W5, share first |
+| Compact first tool results, full result behind an id | the tools are Qwen Code's own; size clearing is already off (threshold −1, G2); G2's log holds no message text, so the share of tool output in the fresh tokens is unknown | W3: Qwen Code does it by default above 25,000 characters; G2's tool output was whole files below that. No A/B |
+| Typed CPU math tool | G2 contains no arithmetic; no fixture set exists; the report's break-even: avoided decode tokens / decode rate > CPU time + turn overhead + extra fresh tokens / prefill rate | W4: 12 calculations (≈ 200 tokens) in 151,058 generated tokens of 8 sessions. Not pursued |
+| Reasoning effort per turn | the API has Off / Low / High / XHigh (`crates/template/src/lib.rs:13`, `crates/server/src/api/prepare.rs:53`), forced calls only without thinking (`prepare.rs:127`); Qwen Code sends one effort per session; the log does not separate reasoning tokens | not pursued (user, 2026-12-09) |
 | Schema grammars (XGrammar-2) | section E: no grammar in engine or server, a mask changes the sampled tokens; E2: 0.2–0.3 % one-token rounds inside calls. The report itself asks for it only if invalid-call retries show up | not pursued |
-| EqiForge (equality saturation over tensor algebra) | section P: no compiler project; its gains are on NVIDIA with generated kernels at a relative error of 0.01, which the bit-identity rules exclude; P4: only the window predicts the window | not pursued |
+| EquiForge (equality saturation over tensor algebra) | section P: no compiler project; its gains are on NVIDIA with generated kernels at a relative error of 0.01, which the bit-identity rules exclude; P4: only the window predicts the window | not pursued |
 | AutoCache (222.6× cache compression) | Q8: cells compress by ≤ 6 %, K/V compression closed; a lossy live state touches sparse attention and GDN. Only a parked snapshot could use it | not pursued; reopen with T5 if restore time asks for it |
 
 - [x] W1 `host` Telemetry first. Recompute the report's G2 table from
@@ -2286,25 +2399,143 @@ None of the eleven cited papers was read yet (W2).
   bytes, a reply that is not streamed, and a request body — passes (it caught the first version,
   which decided "stream or not" on a first chunk of one byte). G2's sentence is corrected in its box.
   Not run against a live session: the next Qwen Code run (W3 / W5, G2's open session) uses it.
-- [ ] W2 `host` Read the eleven cited papers: each exists and says what the report says (Physical Cost
+- [x] W2 `host` Read the eleven cited papers: each exists and says what the report says (Physical Cost
   of Context: −33.3 % logical prompt, +608.5 % uncached prefill, +36.9 % wall time; CoACT −33 % tokens;
   SymCode up to +13.6 points; Ares up to −52.7 % reasoning tokens; AutoCache 222.6×; PAL, Beyond
   Accuracy, Context Has a Price, LLMCompiler, XGrammar-2, EqiForge as cited). Note per row what differs.
-- [ ] W3 `host` → `card` Tool-result size. Offline: which settings or hooks of Qwen Code 0.29.6 can
+  **Done 2026-12-09 (no card; abstract pages and the HTML versions fetched; of each HTML page the first
+  ≈ 40,000 characters were read verbatim, what is marked "summary" below comes from a machine summary
+  of the rest and is not confirmed).** All eleven exist under the cited addresses and every cited
+  figure is in them. The report's version of 2026-12-09 (2522c7d) no longer cites Ares and
+  LLMCompiler and keeps the effort on high; both were checked all the same. What differs, per paper:
+  - *Physical Cost of Context* (arXiv 2610.34763; v1 26 Oct, v2 4 Nov 2026; NeurIPS 2026 workshop):
+    −33.3 % prompt, +608.5 % uncached prefill, +36.9 % wall time are Table 2, policy **Mask-5** (tool
+    outputs older than the last five replaced by a placeholder) against **Eager** (retrieval
+    preloaded, full history), not against the plain agent; the paper has no "rolling" policy (that
+    word is *Context Has a Price*'s). 100 SWE-bench Verified tasks, 32 calls at most, one trajectory
+    per arm, no intervals on the three figures; v1 has the same numbers, so "November revision" marks
+    nothing. Left out by the report: Mask-5 resolves 26 of 100 against 29 and **misses the paper's own
+    quality gate**; energy proxy +125.6 %; the authors call the cause "consistent with" lost prefix
+    reuse and name changed trajectories as a second one. Its Eq. 1 is the report's `U = P − C`.
+  - *CoACT* (2607.02911, 3 Jul 2026): −33.0 % total tokens is the mean over three agent models
+    against the uncompressed agent on mini-swe-agent (Qwen3.5-35B-A3B −36.0 %, Deepseek-v4-Pro
+    −18.7 %, Gemini3-Flash −38.4 %); pass@1 57.0 → 60.5, 76.5 → 75.0, 73.5 → 77.5. The compressor
+    is a trained Qwen3.5-4B, applied to the newest observation only, the history stays as it is.
+    Sample of 200 tasks: summary only.
+  - *Context Has a Price* (2611.22238, 17 Nov 2026): as cited. Its own masking rows: cost +116 % /
+    +87 % with a cache at a tenth of the price, −19 % / −25 % without a discount (201 tasks).
+  - *PAL* (2211.10435): as cited.
+  - *SymCode* (Findings of EACL 2026, pp. 1489–1503): "up to 13.6 percentage points over baselines"
+    is in the abstract (MATH-500, OlympiadBench among the benchmarks); which baseline and which
+    models was not read — the PDF did not come through as text.
+  - *Beyond Accuracy* (ACL 2026 long, pp. 7456–7477): as cited; its words are "token counts and
+    toolcall counts fail to capture this real computational cost", the eviction is of the KV cache
+    during the pauses a tool call makes, and its measure is prefill token equivalents.
+  - *Ares* (2603.07915, 9 Mar 2026): "up to 52.7 %" fewer reasoning tokens against fixed high
+    effort is the abstract's figure for TAU-Bench with the RL-trained router (476k against 1,007k
+    tokens: summary only); the table's plain Ares row read verbatim is 652k against 1,007k (−35 %)
+    at the same 54.8 % on Retail, and 36.0 against 38.0 on Airline. Agent gpt-oss-20b, router
+    Qwen3-1.7B. It says the effort can change with the KV cache kept, and measures no cache hits —
+    W5's first question is not answered by it.
+  - *LLMCompiler* (2312.04511, ICML 2024): as cited (a graph of calls run in parallel; up to 3.7×
+    latency, 6.7× cost against ReAct).
+  - *XGrammar 2* (2601.04426, 7 Jan 2026; written without the hyphen): as cited; token-mask caches
+    shared across grammars, compilation ≈ 10 ms against > 1,000 ms, within 6 % of unconstrained
+    end-to-end latency.
+  - ***EquiForge***, not "EqiForge" (2609.12330, 11 Sep 2026, "Unleashing the Power of Equality
+    Saturation for Tensor Program Superoptimization"; spelling corrected here and in `research/07`):
+    PyTorch → generated Triton kernels; mHC 5.84× over `torch.compile` and the rule
+    `MatMul(X∘a, W) ≡ MatMul(X, W)∘a` read verbatim; NVIDIA A100 / RTX 5090 only and the relative L2
+    tolerance of 0.01: summary only.
+  - *AutoCache* (2612.03651, 2 Dec 2026): 222.6× is K/V and recurrent state together on Qwen3.5-9B
+    "at comparable accuracy", no number given; "RULER at 32K" and "≈ 95 % of the uncompressed
+    accuracy" are stated for the K/V-only figure of 291.1×. A storage ratio (original / stored
+    bytes; 19.0× when the recurrent state is not compressed), decompression held to ≥ 10 GB/s.
+  **For the boxes below:** nothing here changes a verdict of the table above. W3's premise is the
+  best supported one (two papers, and both put the loss in the changed history, which a compact
+  first result avoids), with the caveat that the 608.5 % is one model, one scaffold, one run per
+  task. W5 has less behind it than the first report said: −35 % at equal accuracy on one benchmark
+  read verbatim, on a 20B agent with a trained router.
+- [x] W3 `host` → `card` Tool-result size. Offline: which settings or hooks of Qwen Code 0.29.6 can
   shorten a tool result before it enters the history (and keep it unchanged afterwards), and the share
   of tool output in the fresh prompt tokens of a session (needs W1's collector). Card A/B only if a
   mechanism exists and the share is worth it (10K fresh tokens ≈ 4–5 s at T4's deep prefill rates):
   full against compact results, same task, own cache state per arm, the 262144 route; fresh and cached
   tokens, recovery reads, time per successful task. Tasks: G2's read-heavy one, an edit-and-test one,
   one that crosses full compaction (both open from G2).
-- [ ] W4 `host` CPU math tool. First the share: generated tokens spent on arithmetic in a real session
+  **Offline half done 2026-12-09 (no card); closed without a card A/B: the compact first result is
+  already what Qwen Code does where it can be done, and what G2 paid for was file text the task asked
+  for** (`bench/results/W3-20261209/share.py`, `share.txt`).
+  **Mechanisms, read in the installed bundle (`chunks/chunk-LBJDXM5T.js`, `chunk-U4NRTZSH.js`; the
+  package says 0.29.5, G2's `qwen --version` said 0.29.6; none of it run):**
+  - `tools.truncateToolOutputThreshold` (25,000 characters) and `tools.truncateToolOutputLines`
+    (1,000): a longer result is cut once, when the tool returns — a fifth from the head, the rest from
+    the tail, the whole output saved to a file in the project's temp directory and named in the
+    result. That is the report's "compact first, full behind an id", and the history is not changed
+    afterwards. `read_file` is exempt from the save-to-file gate (`GATE_EXEMPT_TOOLS`); whether the
+    cut itself applies to it was not established.
+  - `tools.toolOutputBatchBudget` (200,000 characters for one batch of results), and a cut by
+    remaining context shortly before auto-compaction — the latter only while the threshold above is
+    not set explicitly.
+  - Hooks: `PostToolUse` can append `additionalContext` or stop the call, it cannot replace the
+    result; `PreToolUse` can rewrite the call's input (`updatedInput`), e.g. force a `limit` on
+    `read_file`. Nothing else shortens a result before it enters the history.
+  - `read_file` keeps a cache per file: a repeated read of an unchanged file whose earlier result is
+    still in the history returns a stub ("Wasted call — file … unchanged since it was last read", ≈
+    60 tokens). A clearing of old results disarms it for the cleared files.
+  **Share in G2** (124 requests, 482,651 fresh prompt tokens): 168,463 were the history read again
+  after the two clearings, 7,506 the first request; of the other 306,682 nearly all is tool output —
+  984,774 characters of results entered the history (request side, 121 of 123 batches) ≈ 304,000
+  tokens (at `read_file`'s measured 3.24 characters per token; ≈ 63 % of all fresh tokens).
+  `read_file` 87 % of it: 103 reads, 98 of whole files, median 2,412 and at most 4,970 tokens, no
+  result above 16,500 characters — the 25,000 cut never fired. `grep_search` 10 % (≈ 1,200 characters
+  each), the rest 3 %. The client stream (`qwen.jsonl`) holds only the display line of a grep or glob
+  ("Found 8 matches"), so sizes per tool come from the proxy's request log.
+  **Reading:** (1) the 31 identical repeated reads (87,608 tokens, a third of the read text; report
+  §"Where the recorded coding session spent tokens") each came after a clearing; with the size
+  clearing off since G2 the built-in stub answers them — the report's 86,244 tokens are a setting
+  already made, to be confirmed in G2's open session, not an A/B. (2) What is left is whole source
+  files of ≤ 400 lines that the task was to read; a lower threshold only cuts them head and tail
+  (8,000 characters: −22 % of the read tokens on 51 results, fixed actions) and invites the read
+  again with an offset. (3) Build and test output, where a compact first result does pay, is cut and
+  saved by default at 25,000 characters; G2 ran no shell command, so there is no size on record.
+  **Carried to G2's open session (edits and shell commands, through `tools/qwen-proxy.py`):** count
+  the "Wasted call" stubs against repeated reads, the sizes of shell results and how many reach the
+  25,000 cut, and the fresh tokens after full compaction. Reopen this box if shell output turns out
+  to be a large share below the cut.
+- [x] W4 `host` CPU math tool. First the share: generated tokens spent on arithmetic in a real session
   (none in G2). Stop if it is under the break-even above. Otherwise fixtures from this repo's own
   `analyze.py` results (ratios, medians, percentiles, GB / GiB), model alone against the tool, exact
   answers required, time per correct answer.
-- [ ] W5 `host` → `card` Reasoning effort. Offline: whether a change of effort between turns changes
+  **Share measured 2026-12-09 (no card), under the break-even by more than a factor of ten: stopped
+  here, no tool, no fixtures** (`bench/results/W4-20261209/share.py`, `share.txt`; counts only, no
+  session text is stored). Every Qwen Code session on record for the engine's model: G2 and the seven
+  chat files under `~/.qwen/projects` (2026-12-06 … 12-09; one long game-code review of 34 turns and
+  70,596 generated tokens, six short ones) — 173 turns, 151,058 generated tokens, 269,948 characters
+  of reasoning and answers. Lines outside code fences that hold a calculation with its result
+  (number, operator, number … = / ≈ / → number): **12**, 4 in G2 and 8 in the long session. The
+  calculations themselves are 657 characters (0.24 % of the text, ≈ 200 tokens, ≈ 17 per
+  calculation, e.g. a spawn budget `5 + 1*2.5 = 7.5`); the whole paragraphs they stand in are 2.4 %
+  (≈ 3,450 tokens), an upper bound that counts all the surrounding reasoning as arithmetic.
+  **Against the break-even:** a tool call is a turn of its own — G2's tool-call turns took 0.79 s
+  (median), ≈ 200 tokens of decode at 250 tok/s, before the call's own arguments and the result's
+  prefill. A calculation of ≈ 17 tokens costs ≈ 0.07 s done in the model's head; a call would have
+  to replace ≈ 12 of them at once to pay, and the 12 on record are spread over two sessions.
+  Limits: a pattern match, not a reading (it misses arithmetic done in words and counts a formula
+  quoted from source with a number after it); no session here was benchmark analysis, the kind of
+  task the report had in mind — that work is not done through Qwen Code on this machine. Accuracy
+  (whether the 12 results are right) was not checked: the box asks for time per correct answer only
+  past the share. Reopen if sessions with tables of numbers to reduce show up in the log.
+- [x] W5 `host` → `card` Reasoning effort. Offline: whether a change of effort between turns changes
   the rendered prefix (`crates/template`) and so the cache hit; whether Qwen Code can set the effort
   per turn; the reasoning share of generated tokens (W1's collector). Card A/B only then: `high`
   against `low` on G2's task, same acceptance check, retries and escalations counted.
+  **Closed 2026-12-09 on the user's word: not necessary, nothing built or run.** The effort stays on
+  high for every turn. On record from the other boxes: the template takes the effort as a variable
+  of the rendering (`crates/template/src/lib.rs:147`), whether a change moves the prefix was not
+  rendered; visible reasoning was ≈ 51 % of G2's generated tokens (`research/07`); Ares measures no
+  cache hits (W2).
+
 
 ## V — Vision encoder (user request 2026-12-09, after the Reddit feedback)
 
@@ -2524,18 +2755,323 @@ then p += max(nx, ny)). Defaults as the llama.cpp route: 1024 tokens per image. 
   `--mmproj ~/Downloads/Qwen4-35B-A3B-mmproj-BF16.gguf` (262144, 1024 tokens per image); the binary was
   rebuilt after V10's change. README: the flag. Not run through llama-swap yet.
 
+## AV — Video and audio input (user request 2026-12-09)
+
+Asked for after section V: does the model take more than text and images, and if so, serve it.
+What is known on 2026-12-09, by reading only:
+- **Video: the model takes it.** The chat template has a `video` part (`<|vision_start|><|video_pad|>
+  <|vision_end|>`, token 248057), the tower's patch embedding is a Conv3D with two temporal slices
+  (`v.patch_embd.weight`, `.weight.1`; a still image feeds one frame to both, `research/01` §13), and
+  press coverage of the release names text, image and video input (a web search, the model card itself
+  not read). The reference build has the path: `tools/mtmd/mtmd.cpp` (`[QWEN_VIDEO]`: frames of one video
+  merged in pairs) and `mtmd-helper-video-ffmpeg.cpp` (`MTMD_VIDEO`, needs the `ffmpeg` binary), so
+  there can be an oracle. `research/01` has the video path as an outline only (§16, item 11).
+- **Audio: no encoder in the files here.** The vocabulary has `<|audio_start|>` 248070, `<|audio_end|>`
+  248071, `<|audio_pad|>` 248076 and four `tts_*` tokens, and the template renders an `audio` part, but
+  `Qwen4-35B-A3B-mmproj-BF16.gguf` declares `clip.has_vision_encoder` alone and the search found no
+  mention of audio input. Most likely vocabulary shared across the family. AV1 settles it.
+
+Section V's constraints hold: weights and scratch inside V's budget, a text-only sequence runs exactly
+today's pipelines, media enter through prefill chunks only, no http(s) fetch.
+
+- [x] AV1 `host` What the release contains, from the upstream repository itself (model card,
+  `config.json`, `preprocessor_config.json`, `video_preprocessor_config.json`, the list of weight
+  files): input modalities, the video defaults (fps, frame and pixel limits), and whether any audio
+  tower exists. **If there is none, audio ends here** with a line in the decisions log, and AV8 is void.
+  **Done 2026-12-09 (read from `Qwen/Qwen4-35B-A3B`, revision c93e56b8; `research/01` §13.4): text, image and
+  video; no audio tower, audio ends here.** `pipeline_tag: image-text-to-text`, "Causal Language Model with
+  Vision Encoder"; `model.safetensors.index.json` lists 1,466 tensors — language model 1,101, `model.visual`
+  333, `mtp` 31, `lm_head` 1 — and none for audio; `config.json` has no `audio_config`. The audio tokens exist
+  only in the tokenizer and in the compatibility chat template. Video defaults: `video_preprocessor_config.json`
+  has the pixel budget alone (4,096 … 25,165,824 pixels over all frames = at most 12,288 embeddings per video;
+  the card recommends 469,762,048 for long videos), fps 2 and 4 … 768 frames are `Qwen3VLVideoProcessor`'s
+  class defaults (transformers 5.26.0), `temporal_patch_size` 2.
+- [x] AV2 `host` Video spec: `research/01` §13.4 from the verified reading of the HF processor and of
+  mtmd — frame sampling, resize per frame under the video pixel budget, which two frames meet the two
+  Conv3D slices, tokens per frame pair, an odd last frame, the text between frames (timestamps:
+  `mtmd_video_template`), and the (t, y, x) positions of consecutive frame pairs and the advance of p
+  after a video. No [NV] left, as V1.
+  **Done 2026-12-09: `research/01` §13.4**, from mtmd and from upstream's `processing_qwen4.py`, transformers'
+  video processor and `modeling_qwen4_moe.py`; sampling, stamps, sequence and positions are confirmed by AV3's
+  dumps. In short: 2 frames per second, 4 … 768, `round(linspace)`; one frame size per video from the pixel
+  budget; frames 2k / 2k + 1 meet `weight` / `weight.1`, an odd last frame is the still-image form; per pair
+  `<%.1f seconds>` (the pair's midpoint, 6–8 tokens) + `<|vision_start|>` + nx · ny embeddings +
+  `<|vision_end|>`; every pair is placed as an image, p += max(nx, ny).
+  **Two things are not settled by reading, because llama.cpp and upstream differ** (§13.4's table): upstream
+  keeps the template's `<|vision_start|>` / `<|vision_end|>` around the whole video, mtmd has nothing there;
+  upstream hashes a video cell as `<|video_pad|>` 248057 in PLE, llama.cpp as 248056. The engine can do either
+  (it writes the text and the cell's token itself). AV5 builds llama.cpp's form for the gates and keeps both
+  as switches; which one is served is a question for AV6 / AV7.
+- [x] AV3 `host` Oracle dumps from llama.cpp CPU (`tools/vision/refs.sh` pattern, `refs/video/`): tower
+  embeddings, positions and logits after video + question for 2–3 synthetic clips (few frames, an odd
+  frame count, one at the frame limit). First check that `libmtmd.so` of `build-ref` was built with
+  `MTMD_VIDEO` and how frames reach it without ffmpeg (bitmaps marked `is_video`).
+  **Done 2026-12-09: `tools/vision/refs-video.sh` (CPU, 116 s), clips from `tools/vision/clips.py`, dumps in
+  `refs/video/`.** `build-ref` has `MTMD_VIDEO=ON`; the frames go in through mtmd's own decoder interface
+  (`vision-dump --video FILE.rgb W H N FPS`: a decoder that hands out raw frames), so sampling, stamps and
+  the pair merge are mtmd's, not the tool's — no ffmpeg, and therefore no scaled frames: every clip is at a
+  size mtmd takes as it is. `embd.bin` now holds all media chunks of a prompt.
+
+  | case | clip | sampled | cells (embeddings) | what it is for |
+  | --- | --- | --- | --- | --- |
+  | `pairs3`, `pairs3-v` | 160 × 96, 24 frames, 8 fps | 6 → 3 pairs of 5 × 3 | 80 (45) | pairs; `-v`: `patch_bias`, `inp_pos_emb`, `layer_out-*` per pair (`#k`) |
+  | `odd5`, `odd5-v` | 96 × 128, 20 frames, 8 fps | 5 → 2 pairs + 1 of 3 × 4 | 71 (36) | the odd last frame, ny > nx |
+  | `limit768` | 64 × 32, 800 frames, 2 fps | 768 → 384 pairs of 2 × 1 | 4,513 (768) | the frame limit, 3,745 logit rows |
+  | `big4` | 384 × 256, 16 frames, 8 fps | 4 → 2 pairs of 12 × 8 | 219 (192) | the lower frame limit, a larger grid |
+  | `pairs3-outer`, `big4-outer` | | | 82, 221 | upstream's wrapper around the video written into the prompt |
+  | `pairs3-fa`, `big4-fa` | | | | flash attention in the tower: the oracle's distance to itself |
+
+  Read from them: positions and stamps as §13.4 says. **The oracle is far from itself end to end:** the two
+  tower forms give embeddings 0.5–0.9 % apart (as for images), and the logits after the video then differ by
+  a mean KL of 0.53 (`big4`) and 0.85 (`pairs3`), top-1 equal on 26 of 35 rows — AV7's end-to-end threshold
+  has to come from that pair, the tower gate from the embeddings. **And a hint on the wrapper question:** on
+  `big4` the answer's first token is `<` (p 0.55, the model continues the stamps) in mtmd's form and
+  `<think>` with upstream's wrapper; on `pairs3` it is `<think>` in both. Two clips, no generation.
+  Not in the oracle: a clip that needs resizing (ffmpeg's scaler), the PLE token 248057 (llama.cpp cannot).
+- [x] AV4 `host` CPU reference: `crates/vision` with two different frames in the patch embedding and the
+  frame sequence; `Reference::forward` with the video positions; both against AV3.
+  **Done 2026-12-10 (`crates/reference/tests/video.rs`, 66 s of CPU; `refs/video/pairs3-lf` added to
+  `tools/vision/refs-video.sh`).** `vision::video`: `sample`, `frame_size`, `stamp`, `stamp_tokens` (no
+  tokenizer needed: `<` 27, a token per digit, `.` 13, ` seconds` 6283, `>` 29), `preprocess_frame`;
+  `Layout::cells(grid, token)` for a frame pair; `Vit::embed_pair` / `forward_pair` (first slice on the
+  first frame, second on the second; no second frame = the still-image form).
+  - `sequence_as_mtmd` (no model): all four clips — sampled frames, frame size, `media.txt`, the tokens
+    around every pair and every cell's position equal the oracle's.
+  - `tower_pairs`: the patch embedding of two different frames within 9.2e-8 of llama.cpp's
+    (`patch_bias#k`), every block from llama.cpp's input ≤ 3.0e-4, merger ≤ 5.7e-5; free-running 3.9–6.7e-3
+    with ggml's rounding, 4.5–7.6e-3 in plain f32; the odd last frame the same. The first frame in both
+    slices is 0.66–0.80 from the oracle: the second slice does read the second frame.
+  - `layers_after_video` (teacher-forced, the oracle's seven chunks of `pairs3`): worst residual
+    1.3e-3, layer-3 q / k ≤ 2.4e-5, PLE rows equal, and with every layer forced the logits equal
+    llama.cpp's to 1e-13 — positions, embedding rows and the PLE token of a video cell are right.
+  - `logits_after_video` (free-running) is the weak check and says so: mean KL 1.05 (`pairs3`) and 0.89
+    (`big4`) with ggml's rounding, 0.91 / 0.77 in f32, against llama.cpp's 0.85 / 0.53 to itself; the same
+    in one chunk and in the oracle's chunks. The cause is the prompt, not the video: on the ten text cells
+    before the first pair the reference's own two formats are up to 4.8 nats apart
+    (`prefix_sensitivity`) — the model does not know what follows `user\n<0.` in mtmd's form.
+    **For AV7:** an end-to-end KL gate on these clips cannot work; gate on the tower's embeddings and on
+    the layers. And one more hint for the wrapper question of §13.4 (not a result).
+- [x] AV5 `host` → `card` Engine: the patch-embed kernel with both slices (today (W0 + W1) · patch), a
+  video's frame pairs through the tower in batches that fit the prefill scratch, `<|video_pad|>` rows
+  and positions in `Session`, checkpoints and restore across a video. A text-only or image-only
+  sequence must run the pipelines of today.
+  **Done 2026-12-10 (`bench/results/AV5-20261210/`, three short card runs, 0 kernel amdgpu lines).**
+  - **Tower:** `Vit::encode_pair` / `encode_pair_in`. `vit_unfold` takes a second frame (48 column groups
+    per frame, K = 1,536) and the tiles hold one more matrix, `[W0 | W1]` (3.5 MB, behind the others); an
+    image and an odd last frame keep matrix 0 (the summed slices) and K = 768. **An image is the same bits
+    as before:** the embeddings' hash of the five image cases, both weight homes, equal on the tree
+    without the change and with it. `--test vit_video`: the pairs of three clips against the fp32
+    reference 7.3e-4 … 3.1e-3 (cosine ≥ 0.999995; against llama.cpp's CPU rows 4.5e-3 … 1.3e-2); one
+    frame alone or the two swapped are > 5e-2 away. A pair costs 6–12 ms with the weights on the card,
+    37–42 ms streamed (15 … 96 embeddings).
+  - **Session:** nothing new was needed — to the language model a frame pair is an image: one
+    `ImageCells` per pair, the stamps and delimiters between them text. `Plan` (and the reference's
+    `embed`) now take cells of `<|video_pad|>` as well as `<|image_pad|>`, so both forms of §13.4 run;
+    unit test `video_plan` (positions as `vision::Layout`, identity per pair, rows of a chunk across two
+    pairs, no checkpoint inside a pair).
+  - **End to end, `--test vit_llm video_prompt`** (F16 K/V, 65536, streamed tower; `pairs3` in both
+    forms, `big4`): plain = speculative on 32 tokens; a second turn reuses the video's cells (87 of 99,
+    89 of 101, 226 of 238); another second pair reuses 0 (≤ the cells before it: these prompts have no
+    checkpoint before the pair); the logits of the continued session equal a fresh one's. Last-row KL of
+    the GPU against the fp32 reference on the same rows: 2.8e-1, 6.3e-8, 3.6e-3 — with the reference's
+    own two formats 3.6e-1 … 1.2 apart on that row, so no threshold is asserted (AV4's finding); with the
+    GPU tower's rows 1.2e-1, 3.9e-1, 8.0e-1. `image_prompt` and `text_same_bits` pass as before.
+  - **Not built:** batches of pairs. Every pair is one encode of its own (it fits the scratch like an
+    image); a streamed encode has ≈ 30 ms of weight copies whatever its size, so a long video wants
+    several pairs per pass — attention then has to stay inside a pair. AV7 measures first.
+**AV6 and AV7 parked 2026-12-10 (user): this is a coding engine, and a video file needs a decoder (an
+`ffmpeg` subprocess) that nobody who uses the repository should have to install. What is built stays
+— the reference, the tower's frame pairs, the session in both prompt forms; a text or image request
+does not touch any of it. To take it up again: AV6's two decisions (frames from the client need no
+decoder; which prompt form), then AV7.**
+- [ ] AV6 `host` Server: a `video` / `video_url` content part. **Decision for the user before building:**
+  (a) a list of frames as image data URIs — no decoder, the client samples; (b) a video file as data
+  URI or local path decoded by an `ffmpeg` subprocess, as mtmd does — a runtime dependency. Suggested:
+  (a) first. Limits (`--video-max-frames`, tokens per frame) with the defaults AV1 finds; a prompt of
+  n frames costs n / 2 × tokens per pair of context, so the limit is a context decision too.
+  From AV1 / AV2 (2026-12-09): upstream's defaults are 2 fps, 4 … 768 frames and at most 12,288 embeddings
+  per video, plus 8–10 text cells per pair (≤ 3,840 at 384 pairs). With (a) the client's frames carry no
+  time: the part needs an `fps` (or the stamps) beside the frames — HF assumes 24 if it is missing. A second
+  decision belongs here: the form of §13.4's table that is served (wrapper around the video, PLE token).
+- [ ] AV7 `card` Gates and speed: tower and end-to-end KL against AV3, encode ms per frame pair and for
+  a clip at the frame limit, text and image requests unchanged (bits and speed), `two_turns` across a
+  video; then the `amd-engine` route, README, decisions log.
+- [x] AV8 `host` Audio — **void 2026-12-09: AV1 found no audio tower upstream.** Was: only if AV1 finds one: convert it (the mmproj here has
+  none), then spec, oracle, CPU reference, kernels and server part as V1–V9 did for vision. Write its
+  boxes then, not before.
+
+## F — Prefill toward 3,500 tok/s (research/09, 2026-12-09)
+
+The boxes F1–F27 are in **`todo/2026-12-09-prefill.md`** (from `research/09` and, adjusted the same day,
+`research/10`; its own lists say which are for 2026-12-09, experimental or later). Its first unchecked box
+is the next prefill task; `TODO.md`'s rules apply there, except where that file's decision of 2026-12-09
+replaces the quality gate for prefill.
+Done 2026-12-09: F1–F5, F7 — single f16 and 2,048-token chunks are served, 4,086 prompt tok/s on `long`.
+Done 2026-12-09: F6 — the indexer scores of a prefill round as one WMMA product (`pf_attn_score`, split
+queries): 3,053 → 3,976 tok/s at 123K depth, `long128k` on the endpoint 3,322 → 3,800 prompt tok/s.
+Done 2026-12-09: F23 — no conversation was continued after a process end in 4 days of sessions (0 s per
+day of cold re-read): prompt state on disk (F26) stays unbuilt.
+Done 2026-12-09: F17 — top-1 flips by the reference's margin: single f16 flips 4 positions above 1 logit of
+3,354 against llama.cpp Vulkan (split 7; llama.cpp's two backends 12 between them); first tool calls equal
+in all three formats; needles 9 / 9 / 8 of 9 (f16 found one and declined to repeat it).
+Done 2026-12-09: F18 — no role carries the error of single f16: each of 12 roles alone moves the logits
+4.6–6.2e-3 (mean KL) from split, all together 6.05e-3; F19 (mixed format) is void by that.
+Done 2026-12-09: F20 (CPU, 6K depth only) — a block selection shared by a round of 64 prefill queries drops
+160–227 of a query's 512 blocks (19–25 % of its attention weight), mean KL 6–7.5e-2; the union is 1,515
+blocks. No approximate selection; F9 has to mask per query.
+Done 2026-12-09: F24 — the expert kernels wait for their pair tiles: 46 / 61 / 73 % of a wave slot's time at
+runs of 32 / 64 / 128 pairs is the wait for one tile's two global loads (240–470 ns each, one tile at a time),
+the whole decode 23 / 12 / 7 %, the barriers 2–5 %; read from RGP captures with `tools/sqtt_read.py walk`.
+Done 2026-12-09: F25, first piece — the expert GEMMs load their pair tiles ahead of the products
+(`PF_EXP_AHEAD`, default 1): bit-identical, the two kernels 162.7 → 114.6 ms per 2,048-token chunk, cold prefill
+through the endpoint 4,186–4,196 → 4,544–4,569 prompt tok/s on `long`, 4,077–4,093 → 4,397–4,414 on `long128k`.
+Done 2026-12-09: F9 — void, no kernel: `attn_sparse` for a round of 64 queries costs 38 ms per 1,024 tokens
+with the recorded selections and 33.8 ms with one selection for all 64; the reads are ≤ 11 % of it.
+
+Done 2026-12-10: F15 — the dense product in other forms (128 × 256 and larger blocks, grid order, loads a
+step ahead), all bit-identical: the blocks lose 5–8 %, loads ahead save ≈ 2 of 83 ms per 2,048-token chunk
+(0.4 % of prefill); nothing adopted, `PF_GEMM_*` stay as switches.
+
+Done 2026-12-10: F14 — the mixer's up product and its last part in one kernel (`pf_hc_upmix`, default;
+`PF_HC_FUSE=0` = the pair): bit-identical, 25.3 → 13.8 ms per 2,048-token chunk, cold prefill 4,445–4,463 →
+4,551–4,586 prompt tok/s on `long`, 4,292–4,316 → 4,395–4,431 on `long128k`. Its first form, with the grid
+along the tokens, was 43 % faster alone and 1.5 % slower through the endpoint.
+
+## D — What the Strata-7900XTX fork does that we have not tried (2026-12-10, for 2026-12-11)
+
+The boxes D0–D6 are in **`todo/2026-12-11-strata-7900xtx.md`**: a HIP fork of Strata that reports 8,625
+prompt tok/s on this card (IQ3_S weights, 16,384-token chunks; README only, nothing run here) against
+our 4,551–4,586. Untried here: prefill attention with two queries per WMMA tile (D2, takes N2's place),
+the GDN scan with its inverse computed ahead in 16-token chunks (D3, continues F21), and what larger
+chunks would need in memory (D4, D5). D6 is a B7 protocol run of the current build. D0 comes first: the user
+builds the fork here and measures it (it needs its own IQ3_S model files). Its first unchecked
+box is the next task of that file.
+
+Done 2026-12-10: F13 — gate + up + SwiGLU of the routed experts in one kernel (`gemm_expgu_iq4_xs`, default;
+`PF_EXP_GU=0` = the three kernels): 86–90 → 62–65 ms per 2,048-token chunk, cold prefill 4,587 → 4,857–4,878
+prompt tok/s on `long`, 4,424–4,435 → 4,703–4,706 on `long128k`. h is one f16 step off in 6e-5 of its
+values; `prefill_vs_steps` KL mean 1.35e-2 → 1.83e-2 (recorded, not a gate); q91b not run with it.
+
+## N — Outside proposal of 2026-12-09 (5): Basalt-inspired RDNA3 optimisation
+
+A six-page handoff ("Basalt-inspired RDNA3 optimization", 2026-12-09; not in the repository), written
+without access to this code: four workstreams from Basalt 0.7.2 and AMD's persistent-execution report —
+B1 partitioned top-k, B2 device-planned MoE, B3 WMMA on the existing quants, B4 cross-layer persistent
+execution — and a benchmark protocol. Checked against the records on 2026-12-09, nothing run. Do not
+re-propose the rows marked built, dropped or not pursued without a new measurement.
+
+| Proposal item | What the records say | Verdict |
+| --- | --- | --- |
+| B1 per-stage timing at 4K / 64K / 126K | Q1 (20K / 64K / 126K), T4 (200K / 248K, decode) | done for decode; prefill above 131072 → N4 |
+| B1 partition-local exact top-k + merge, the same tie order | Q7: slices of 32,768 blocks + a merge, 392 cases exact with ties, 23–27 µs against 115–850 for one workgroup | built |
+| B1 top-k below 32,768 blocks | K4: 391–614 → 139–235 µs per window | built |
+| B1 index scoring, decode | Q6: one column scans at the memory rate; the read shared by all columns is exact, −13 … −23 % in a chain, −1.5 … +1.5 % in the window at ≤ 64K | not adopted; at 200K / 248K → N4 |
+| B1 index scoring, prefill | F6: one WMMA product per round, 77 → 9 ms per 1,024 tokens at 123K, 3,053 → 3,976 tok/s | built |
+| B1 pruning bounds | E1: 0.0–0.6 % of indexer blocks discarded | dropped (the proposal says so too) |
+| B2 routing and expert ids on the device | old 5.3: no readback; host 1.3 % of a round (B4, B10) | built |
+| B2 spill path: miss queue, residency map, experts yielding space to K/V | every expert is resident at 131072 and 262144; above 131072 the K/V history goes to host memory instead (section T) | no such path here; no box |
+| B2 indirect dispatch for the work list | Q2: empty workgroups cost ≤ 0.3 % of a window | no box |
+| B3 cooperative-matrix types of the driver | old 1.5: 16×16×16 only, s8 / u8 → i32, f16 → f16 / f32 | done |
+| B3 IQ4_XS / Q4_K decoded in the kernel + FP16 WMMA, prefill | old 7.2–7.7, X1, F7: single f16 served, 2,736 → 3,830 prompt tok/s on `long` | built |
+| B3 chunk sizes 512–8,192 | 512 / 1,024 / 1,536 / 2,048 measured, 2,048 served (F2, F3); 4,096 waits for card memory (F8) | F8 |
+| B3 token batch 1 … 16 in the verifier | windows of 1–4 columns (K1–K10); 8 columns cost ≈ 18.5 ms and gain nothing (C5); WMMA wastes 12 of 16 rows at ≤ 4 columns | built / measured |
+| B3 int8 activations, decode | K9: −1.5 … −7 % per kernel = ≈ 0.2 % of a window, rel-L2 up to 4.5e-2 | dropped |
+| B3 WMMA attention on the Q8_0 cache | old 7.7: `pf_attn_q8` correct, 37.8 against 39 ms — with 54 KB of shared memory; X1 (a) found later that more than 32 KB halves a kernel and never went back | → N2 |
+| B3 integer (s8) cooperative-matrix products | never run here; one outside number (75.3 TOP/s against 84.8 TFLOP/s, `research/04`) | → N3 |
+| B4 launches and barriers counted | K1: 941 dispatches, 629 barriers; old 5.2: every barrier with no kernel = 0.04 ms | done |
+| B4 bounded fused segments | mixers fused (K5, kept); GDN norm + `ssm_out` (K2 b), gate + up + SwiGLU and one-pass route (old 6.6, K3) slower | built / dropped |
+| B4 persistent kernel | section P: ≤ 0.1–0.27 ms per window, and only with the grid-wide spin barrier the rules forbid | not pursued; stays in X |
+| Protocol: needles, tool parsing, greedy identity, MTP boundaries | G1, G2, `spec_equals_plain`, `prefill_mtp` | done |
+| Protocol: tail marker, several needles in one prompt, multilingual / rare identifiers | not on record; G1 / T4's deep needles ran on 2026-12-08, before single f16 was the served prefill format | → N5 |
+| Sources: Strata-rdna3, RDNA Boosts work log, Basalt-Ada, Basalt 0.7.2 source | `research/04` B7 has Basalt's older release from its pages only | → N1 |
+
+Card work of N2, N3 (step 1), N4 and N5: one script and one ask.
+
+- [x] N1 `host` Read the gfx1100 sources the proposal names and `research/04` lacks: Strata-rdna3
+  (`nicejunjie/Strata-rdna3`: kernel fusion, WMMA), the RDNA Boosts work log
+  (`stew675/llama-cpp-rdna-boosts`, `WORKLOG.md`: GDN, QSA, MMQ patches), Basalt-Ada
+  (`KurrynDev13/Basalt-Ada`: MMQ benchmarks), and Basalt 0.7.2 (`jesdga95/basalt`, tag c696074: release
+  notes, top-k, device plan). First whether each exists and under which licence (ideas only where it
+  is AGPL). Result: a section in `research/04` marked as read, not run, and the kernel forms that are
+  in neither "Already built" nor "Tried and dropped". Before N2 / N3: it can change them.
+  **Done 2026-12-10: `research/04` §B12 (read through a fetch tool and in part, nothing run).** All four
+  exist and are MIT. Basalt and Basalt-Ada are NVIDIA (Blackwell, Ada); Strata-rdna3 and the RDNA
+  boosts are HIP on RDNA. **One form is in neither list** — a one-wave "skinny" GEMM for products of
+  fewer than 32 columns — and its products are ≈ 8 of 448 ms here: no box. Everything else is built
+  (expert GEMM decoded in the kernel, sliced top-k, device-side plan), dropped (gate + up + SwiGLU +
+  down in one kernel; all loads first in the routed mat-vecs, K11) or an open box: F15 (their
+  128 × 256, BK 32 GEMM), F8 / F16 (8,192-token chunks: Strata-rdna3 reports 6,994 prompt tok/s on one
+  7900 XTX), F14, F21 (GDN in chunks on matrix instructions — `pf_gdn_delta` is the one prefill kernel
+  the captures of F28 show to be arithmetic only). **For N2:** no source read describes its prompt
+  attention kernel (Strata-rdna3's is "imported from xyzzing/Strata", not opened): N2 stands as written.
+  **For N3:** Basalt uses int8 matrix products (W8A8, a scale per 32 activations) for the Q8_0
+  projections of the prompt path and the RDNA boosts use WMMA iu8 in the verify mat-vec, neither with
+  a rate on gfx1100; the only rate on record stays hipEngine's (75.3 TOP/s against 84.8 TFLOP/s, W7900).
+  N3's step 1 (our own rate of an s8 product) stands and is the cheapest next step of this section.
+- [ ] N2 `host` → `card` Prefill attention on the WMMA kernel, under the shared-memory limit. What is left
+  of prefill attention is `attn_sparse`: 38 ms per 1,024 tokens, flat with depth, bound by its
+  arithmetic per (cell, head) (F9). `kernels/pf_attn_q8.comp` (`PF_ATTN_WMMA=1`) puts the integer cells
+  into f16 products and was no faster with 54 KB of shared memory per workgroup (old 7.7; its own next
+  steps were never taken: ablate the phases, shrink `tl`, 128 cells per workgroup). Host: the kernel
+  below 32 KB, `tools/shaderstats.sh` for spills, and the ring / slot fields it lacks for the tiered
+  cache (`decode/prefill/attn.rs`: the ring form falls back to `attn_sparse`). Card:
+  `prefill_attn_wmma` against the f32 kernel, a chain in `f9_traffic`'s form, the profile at 6K / 123K,
+  the endpoint old / new. Dropped below 3 ms saved per 1,024 tokens.
+- [x] N3 `host` → `card` Integer cooperative matrices (s8 / u8 → i32), which the driver offers and no kernel
+  here uses. Step 1, a kernel test without the model: the raw rate of an s8 product against
+  `gemm_f16`'s on this driver. Only if it reaches the f16 rate: (a) N2's kernel with the Q8_0 cells as
+  the cache holds them and int8 queries (scale per 32 values on the i32 sums), (b) one Q8_0 dense
+  product in `ssm_out`'s shape, weights read as they are stored. Prefill only: its quality gate is off
+  (decision of 2026-12-09), `q91b` and `prefill_vs_steps` are recorded beside the speed. Decode keeps
+  K9's verdict. Below the f16 rate: closed with our own number.
+  **Step 1 run 2026-12-10 (`bench/results/N3-20261210/`, three passes, 0 kernel amdgpu lines): the s8
+  product runs at the f16 rate — no faster. N3 closed on that.** `kernels/xp_gemm_i8.comp` is
+  `gemm_f16.comp`'s loop with `int8_t` operands and i32 accumulators (RADV compiles it to
+  `v_wmma_i32_16x16x16_iu8`; 168 VGPRs against 216); `--test i8_gemm`: 64 sampled cells of every case
+  exact, both kernels on the same operands, median µs per dispatch and TMAC/s:
+
+  | rows × K × tokens | f16 µs | TMAC/s | s8 µs | TMAC/s | s8 / f16 |
+  | --- | --- | --- | --- | --- | --- |
+  | 4,096 × 2,048 × 2,048 | 406–407 | 42.3 | 386–387 | 44.4–44.5 | 1.05 |
+  | 2,048 × 4,096 × 2,048 | 414 | 41.5 | 390–391 | 43.9–44.0 | 1.06 |
+  | 12,288 × 2,048 × 2,048 | 1,079–1,081 | 47.7–47.8 | 1,084–1,086 | 47.4–47.5 | 1.00 |
+  | 2,048 × 4,096 × 4,096 | 803–805 | 42.7–42.8 | 750–760 | 45.2–45.8 | 1.06–1.07 |
+  | 2,048 × 512 × 2,048 | 55 | 39.1–39.3 | 57–58 | 37.3–37.5 | 0.95 |
+
+  The same as hipEngine's W7900 number (INT8 "is not a 2× compute path on gfx11"), now ours. With the
+  rate equal, what an integer form could still save is the conversion in front of the product, and that
+  is small here: (b) a Q8_0 dense product on the stored bytes saves `dq_q8_0`, 2.6 of 448 ms per
+  2,048-token chunk, and its activations would still be packed (to int8 with a scale per 32 instead of
+  to f16) — not built. (a) the attention kernel with the Q8_0 cells as stored belongs to N2: if N2's
+  kernel is built, its operands can be int8 at no loss of rate; on its own it is no box.
+- [ ] N4 `card` Above 131072 on the current build, the unmeasured part of B1. (a) The prefill profile per
+  kernel at 200K / 248K on the 262144 route: the last numbers there are T4's 1,860–1,874 prompt tok/s
+  from before F6 / F7; `pf_attn_score`, the sliced top-k for rounds of 64 columns and the cold cells in
+  `attn_sparse` have no number at that depth. (b) `ATTN_SCORE_WIN=1` against the default in
+  `round_profile` at 200K / 248K, the depth Q6 left it for (T4: ≈ 0.1–0.15 ms of a 9.8 ms round).
+  A measurement; a kernel box only for a stage with ≥ 5 % of a round or ≥ 10 % of a chunk.
+- [ ] N5 `host` → `card` The protocol's checks that no gate has, on the served format (single f16,
+  2,048-token chunks, 262144). `tools/needle.py`: a marker in the last tokens of the prompt (the last
+  partial chunk and the tail that goes through windows; the idea is Basalt's issue #1540) and three
+  needles in one prompt, spread over the ring and the host tier, at 32K / 128K / 250K. One multilingual
+  prompt with rare identifiers beside copy / long / reason: drafts accepted and tok/s. Host: the options
+  and `--dry`.
+
 ## R — Recurrent state (guide p. 10, P1–P2)
 
 Stage A is built: the window leaves the GDN state untouched, columns run in registers, one state read +
 write per layer and round, the accepted prefix is committed by the next round.
 
-- [ ] R1 `card` From B8: state traffic and commit share of a round (`gdn_delta_win`, flush, checkpoints of
+- [x] R1 `card` From B8: state traffic and commit share of a round (`gdn_delta_win`, flush, checkpoints of
   2.6–3.9 ms every 256 tokens). B8: `gdn_delta_win` (state read + write + commit) 340–400 µs per round
   (≈ 4 %, flat with depth); checkpoints 25.6 µs per round in B7's two-turn run. Flush not timed.
-- [ ] R2 `host` → `card` Only if R1 shows a real share: ReplaySSM on one GDN layer, CPU reference first (store
+  **Closed 2026-12-09 on B8's numbers (user): ≈ 4 % of a round is no share to build R2 for.** The flush
+  stays untimed; time it if a profile ever shows state traffic growing with depth.
+- [x] R2 `host` → `card` Only if R1 shows a real share: ReplaySSM on one GDN layer, CPU reference first (store
   recent inputs + an older checkpoint, rebuild the state; error growth over long sequences at intervals of
   2 / 4 / 8 committed steps), then all layers.
-- [ ] R3 Tree verification (TreeWY): parked — only with tree-shaped drafts, which nothing here plans.
+  **Void 2026-12-09, not built:** R1 shows ≈ 4 %.
+- R3 (no box) Tree verification (TreeWY): parked — only with tree-shaped drafts, which nothing here plans.
   Proposed again on 2026-12-08 together with Bole (section E): same answer.
 
 ## G — Quality and release (guide p. 11, P2; old 9.2–9.6)
@@ -2543,11 +3079,44 @@ write per layer and round, the accepted prefix is committed by the next round.
 The logit gate exists (`--example q91b`). The guide's K/V precision experiment is done (old A8, 9.1b: Q8_0
 costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
 
-- [ ] G1 `card` Long-context checks: needle retrieval at 32K / 64K / 128K, and a tool-calling set. (old 9.2)
+- [x] G1 `card` Long-context checks: needle retrieval at 32K / 64K / 128K, and a tool-calling set. (old 9.2)
   Needle half done 2026-12-08 on the 262144 route (`tools/needle.py`, T4's run,
   `bench/results/T4b-20261208/needle.jsonl`): 12 of 12 at 32K / 64K / 128K / 250K with the needle at
   90 / 50 / 10 %, greedy, one haystack (llama.cpp source), one phrasing. Open: the tool-calling set.
-- [ ] G2 `card` A real coding session through Qwen Code (`qwen`); fix what breaks; measure what its side
+  **Tool-calling set done 2026-12-09** (`tools/toolcalls.py` + `toolcalls_cases.py`, `--self-test`
+  without a card; `bench/results/G2b-20261209/` first run, `G2c-20261209/` after the changes; the
+  route's server: 262144, `--mmproj`, `PF_MAX_TOK=2048`). 23 cases in Qwen Code's request shape (its
+  system prompt, ten tool schemas and reminder parts as captured; thinking on, effort high): reads,
+  ranges, a Unicode path, three calls in one step, glob, grep, a regular expression, shell commands
+  with quotes, background, files written character for character (code with backslashes, JSON, 151
+  CSV lines), edits against a file in the history, a notebook edit, answers without a call, an
+  answer from a tool result, a retry after an error, and a two-call step after 60,000 / 150,000
+  tokens of an earlier tool result. Per case greedy not streamed, greedy streamed, 3 sampled seeds
+  (1 at depth): 111 requests, 145 s. A reply is graded for form (listed tool, arguments one JSON
+  object, required keys, no key outside the schema, types, enums) and then for the case's intent.
+  **First run: 5 form errors, all one cause** — the model writes Python's `True` / `False` for a
+  boolean now and then (`replace_all` = `True` in 4 of 5 runs of the edit-all case, once
+  `record_as_artifact` = `False`) and the call parser passed it on as the string "True". Changed:
+  a value the schema does not type as a string is JSON, else `True` / `False` / `None` as JSON's,
+  else a string (`text/tools.rs` `json_value`, both the whole and the streamed parser; unit test).
+  What the client sends back then renders as `true`, not as the model's `True`: the prompt cache
+  misses from that token of the turn on. Of the 26 intent misses 25 were six cases of the set
+  (one step asked where looking first is the better step; a prompt that gave a wrong string length
+  and sent the reasoning to the 4,096-token limit) — worded again.
+  **Second run: 20 of 23 cases pass on every run; form errors 0 of the engine's** (the one counted
+  is a 151-line `write_file` cut at 4,096 tokens after 7,004 characters of reasoning, a sampled run).
+  Intent misses 5: `shell-delete` 4 of 5 (told to delete a directory in one step, the model lists it
+  first), `grep-regex` 1 (a sampled run asks `tool_search`). Greedy streamed = greedy not streamed in
+  all 23 cases, both runs. Both deep cases pass on every run (the two calls, exact arguments).
+  Not done: the same set on the llama.cpp route, so a miss with a good form is read as the model's
+  choice, not shown to be one.
+  **Kernel line, both runs, new:** `amdgpu … Fence fallback timer expired on ring comp_1.2.0` once per
+  run (20:14:46, 20:26:40), each time 2–3 s before the end of the 60K case's cold prefill (60,185
+  fresh tokens behind 10,240 cached, 15 s, 4,026 tok/s: near 60–65K tokens of depth by the clock, ±1 s).
+  No ring timeout, no reset, the replies were right. In no earlier `kernel.log` under
+  `bench/results/`. Not looked into: what the engine submits at that point (my guess, unchecked: the
+  step where the prompt passes 65,536 cells).
+- [x] G2 `card` A real coding session through Qwen Code (`qwen`); fix what breaks; measure what its side
   queries cost (each one that leaves the live sequence is a park / unpark or a prefill). (old 9.5)
   **One session 2026-12-08 (desktop, level `high`, 449 s, 0 kernel amdgpu lines;
   `bench/results/G2-20261208/`: `run.sh`, `proxy.py` logs every request, `analyze.txt`).** Qwen Code
@@ -2565,13 +3134,48 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
   document was written with 64 of the file reads cleared. The log has `usage` but no `timings`
   (corrected 2026-12-08, W1: the server does send `timings`, on the finish chunk; `proxy.py` kept only
   the last event, which is the `usage` chunk. `tools/qwen-proxy.py` keeps both). Open: a session with edits and shell commands; full compaction (auto at 222,822 tokens)
-  was not reached. Since this session the size threshold is −1 (user): nothing is cleared before
+  was not reached. W3 (2026-12-09) hands that session three counts: repeated reads answered by
+  the stub, shell result sizes against the 25,000-character cut, fresh tokens after the compaction. Since this session the size threshold is −1 (user): nothing is cleared before
   the compaction.
+  **The session with edits and shell commands, 2026-12-09 (desktop, level `high`, 0 resets;
+  `bench/results/G2b-20261209/` and `G2c-20261209/`: `run.sh`, `task.txt`, `sandbox.sh`, `analyze.txt`,
+  `session.diff`, `NOTES.md`).** Qwen Code 0.29.5 headless in `--approval-mode yolo` inside bubblewrap
+  (`sandbox.sh`: no `/dev/dri`, the home directory hidden, a copy of the repository writable, cargo
+  offline with 12 jobs) on the route's server at 262144. Task: read every file of
+  `crates/{server,engine,gpu}/src`, add `GET /v1/models/{id}` with a test, `cargo test -p server
+  --test http` and `clippy` until clean, `cargo fmt`, `NOTES.md`.
+  **What broke (first run, after 10 s and 8 requests):** the server answered 400 to a tool result that
+  holds the text `<|image_pad|>` — `crates/server/src/api/images.rs` itself — since V7 counted every
+  pad token of the prompt as an image; Qwen Code ended with exit 1. With or without `--mmproj`.
+  Changed: the request's strings are rendered under a stand-in, so the pads of the rendered prompt
+  are the template's (one per image part); the text is put back before tokenizing and a typed pad
+  stays one plain token, as in llama.cpp (mtmd splits at its own marker) (`images::Shield`, unit test;
+  `--test http images` with typed pads beside an image, in a call's arguments and in a tool result).
+  **Second run: the task done in 194 s, exit 0.** Its own test and clippy clean, fmt clean, and the
+  acceptance test appended afterwards (`accept.rs`: both paths 200 with the list's object, 404 with
+  the error body, the list unchanged) passes on its tree. 61 requests, all 200, context up to
+  223,366 tokens, 27,985 tokens generated, 185 s inside requests (prefill 90 s for 314,438 fresh
+  tokens, decode 95 s), 8 s between them. Decode, replies of ≥ 200 tokens: 291 tok/s below 65K, 304
+  at 65–121K, 269 at 180–223K (two replies, 8,713 tokens).
+  **The compaction** came at 222,528 cached tokens: the summary request generated 8,503 tokens in
+  32.0 s (268.6 tok/s), the next request had 7 messages and read 30,438 tokens with 0 cached (7.4 s),
+  and the one after it 27,406 fresh of 33,550 (cached 6,144, 6.8 s): Qwen Code changed text near the
+  start of the history once more (its user-role text grew by 8,916 characters between the two).
+  ≈ 46 s in all. After it the session made 13 more file reads (real reads: the compaction drops the
+  history the stub goes by).
+  **W3's three counts:** repeated reads answered by `read_file`'s stub 0 (97 reads, none repeated
+  before the compaction); shell results 11, median 1,016 and at most 5,897 characters, none near the
+  25,000 cut (one `read_file` result of 25,062); fresh tokens after the compaction 57,844 in the two
+  requests above.
+  The session's change (48 lines in `api.rs`, 32 in `tests/http.rs`) is in `session.diff`, not in
+  the tree: the user's call. Its builds did not show in the decode rates (8 s of tool time).
 - [ ] G3 `card` Soak: 2 hours of agent traffic; VRAM flat, host memory under the 4 GiB park budget + 24
   checkpoints, no desktop stutter, clean recovery from cancelled requests. (old 9.4)
-- [ ] G4 `card` Final table against the baseline, both rerun with the same 5 seeds, per workload and context
+- [x] G4 `card` Final table against the baseline, both rerun with the same 5 seeds, per workload and context
   with the spread; into `research/00`. (old 9.3)
-- [ ] G5 `host` `amd-engine` as the default route once G1–G4 pass. (old 9.6)
+  **Void 2026-12-09 (user), not run:** no further comparison with llama.cpp — the engine is ahead on every
+  measured point; the work is its own speed. Later numbers compare against the engine's own previous run.
+- [ ] G5 `host` `amd-engine` as the default route once G1–G3 pass (G4 is void). (old 9.6)
 
 ## X — Later, parked, out of scope
 
@@ -2580,7 +3184,11 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
   saver stays enabled; the narrowing steps are in `TODO-history.md` (end of Phase 7). Reopen on the next reset.
 - Later: PM4 replay; wave64, persistent kernel, int8 KV with
   rotation, the desktop on the iGPU; the 12 open spec questions of `research/01` §16.1.
-- [ ] X1 **Optional — prefill speedup toward 3,500 tok/s.** Run this when prefill work is picked up again.
+- [x] X1 **Optional — prefill speedup toward 3,500 tok/s.** Run this when prefill work is picked up again.
+  **Picked up 2026-12-09 → section F** (`research/09`); the open items below continue there.
+  **Closed 2026-12-09: the target is passed** — 4,086 prompt tok/s on `long`, 3,800 on `long128k` on the
+  endpoint (F1–F7). The target since that day is ≈ 6,000 (decisions log); its boxes are F's, in
+  `todo/2026-12-09-prefill.md`. What follows is the record.
   The 2026-12-07 cold-prefix rebaseline measured 2,204 tok/s at 19,505 tokens and 1,996 tok/s at
   127,998, with 1,024-token chunks and serving MTP. See `bench/results/prefill-20261207-125958/summary.txt`.
   The optimization sweep reached 2,769 tok/s with 1,536-token chunks and activation-only correction.
@@ -2756,5 +3364,17 @@ costs ≈ 1.1e-2 mean KL against the float oracle; F16 does not fit at 131072).
 | 2026-12-08 | Indexer above 131072 (Q2, Q6, Q7) belongs to section Q; K/V compression closed | split with section T; Q8: selection is spread over depth but sticky in time (LRU of 2× the selection hits 93–95 % at 9K depth), cells compress by ≤ 6 % |
 | 2026-12-08 | `attn_score` stays the default; `attn_topk_wide` needs a multi-workgroup form before any context above 131072 is fast | Q6: one column already scans at the roof, the window gains nothing measurable at ≤ 64K depth; Q7: 115–850 µs per dispatch at 65K–262K blocks |
 | 2026-12-08 | Top-k above 131072 = a top-k per slice of 32,768 blocks + a merge | Q7: exact in 392 cases, 23–27 µs per layer at 65K–262K blocks against 115–850 for one workgroup |
+| 2026-12-09 | Prefill work reopened as section F: chunk size first (2,048), then cheap switches, then attention; the number format stays | user; `research/09`: ≈ 81 ms of a 1,024-token chunk is fixed per chunk, the products are at the kernel form's peak |
+| 2026-12-09 | Prefill: the quality gate (`q91b`, F16-cache logits) no longer blocks a change or a default, its numbers are recorded; target Carnelian's ≈ 6,000 tok/s by its means (single f16, 4K–32K chunks, fused expert and mixer kernels). Decode keeps its gates | user; `todo/2026-12-09-prefill.md` |
+| 2026-12-09 | Prefill: 2,048-token chunks are not pursued (F3, F4 void, F8's estimate void) | F2: 375–377 ms per 1,024 tokens against 371–372 at 1,024-token chunks on the same build; the expert kernels cost 121 → 126 ms per 1,024 tokens, `research/09`'s 81 ms per chunk of fixed cost does not exist |
+| 2026-12-09 | Prefill on single f16 operands is the server's default (`--prefill f16`; `split` and `dense` remain); batched MTP input is the default | user's decision of the same day (no quality gate on prefill); F5, F7: 2,736 → 3,830 prompt tok/s on `long`, 2,503 → 3,379 at 128K, mean KL against llama.cpp 1.41e-2 → 1.45e-2, the F16-cache logits gate misses (KL mean 1.35e-2, a flip at 1.35 logits), decode at 128K depth 305 → 286 tok/s in the one run |
+| 2026-12-09 | The `amd-engine` route serves 2,048-token prefill chunks (`PF_MAX_TOK=2048` in its environment) | user; F3 with single f16: 3,829 → 4,086 prompt tok/s on `long`, 3,374 → 3,562 at 128K, logits bit-identical to 1,024-token chunks, decode unchanged, fits at 262144 with the image tower. This replaces the row above that dropped 2,048 (true for split operands only) |
 | 2026-12-09 | Vision: the tower on the GPU with f16 operands, its weights in host memory and its scratch inside the prefill scratch; images through prefill chunks only; with `--mmproj` text runs the M-RoPE form of `attn_prep` too; the `amd-engine` route serves images | user (Reddit feedback); V5–V8: 133 ms per 1008-token image on the card, first image request 0.85–1.07 s against 3.8–4.2 s on the llama.cpp route, text logits bit-identical and text speed inside the run-to-run spread |
 | 2026-12-09 | Vision: the tower's weight tiles go on the card as far as more than 256 MiB of device heap stay free after the model is loaded (`--vision-reserve`), the rest is streamed | user, knowing it is taken from the margin the desktop grows into; V11: 495–592 of 847 MiB on the card, encode 187 / 198 / 187 → 160 / 174 / 158 ms through the endpoint, the same bits, text speed and GTT use unchanged |
+| 2026-12-09 | Device selection by RADV's family tag: Navi31 / Navi32 / Navi33 (vendor 0x1002), the largest device-local heap if there are several; `benchrun::card` = the AMD device with the most VRAM. Only the RX 7900 XTX has run the engine, budgets and numbers stay its 24 GB | found uncommitted in the tree, committed on the user's word; host check: builds, clippy clean, the loader lists `AMD Radeon RX 7900 XTX (RADV NAVI31)` beside the iGPU (`RADV RAPHAEL_MENDOCINO`, not matched), `benchrun::card` returns the 7900 XTX's sysfs device. `Gpu::new` on the card: with the next card script (`-p gpu --test device device_and_budgets`) |
+| 2026-12-09 | New section AV: video input as its own task after vision, audio only if the upstream release has an audio tower (AV1). X1 closed (target passed, F continues toward ≈ 6,000); R1 closed on B8's ≈ 4 %, R2 void, R3 no box | user; the model's template and Conv3D patch embedding carry video and the reference build has the path, the mmproj here has no audio encoder |
+| 2026-12-09 | Audio input ends: AV8 void. Video goes on (AV4) | AV1: the upstream release has 1,466 tensors, none for audio, no `audio_config`; the audio tokens are vocabulary only |
+| 2026-12-09 | Prefill: the expert GEMMs load their pair tiles ahead of the products by default (`PF_EXP_AHEAD=0` = before) | F24: 61 % of a wave slot's time at the served run was the wait for one tile at a time; F25: bit-identical, +8.5 … +8.9 % cold prefill on `long`, +7.8 % at 128K |
+| 2026-12-10 | Video input parked after AV5: no server part (AV6), no gates on the route (AV7); section N taken up instead | user: a coding engine does not need it, and file input would bring `ffmpeg` in |
+| 2026-12-09 | No more comparisons with the llama.cpp route: G4 void, no baseline reruns. Speed work is measured against the engine's own last run | user: the engine is faster in every aspect, the focus is getting faster still |
+| 2026-12-09 | Outside proposal "Basalt-inspired RDNA3 optimization" → section N: partitioned top-k, device-side routing and WMMA prefill are built; no box for an expert spill path (none exists: experts stay resident, K/V is tiered) or a persistent kernel (section P); N1–N5 added for what has no record | checked against Q1, Q6, Q7, K1–K10, F6, F7, F9, T4, P, old 1.5 / 7.7, nothing run: untried are `pf_attn_q8` below 32 KB of shared memory, s8 cooperative-matrix products, the prefill profile and the shared score read above 131072, tail-marker / multi-needle checks on single f16, and four sources not yet read |

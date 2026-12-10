@@ -51,6 +51,51 @@ pub fn pf_max() -> u32 {
         n
     })
 }
+/// Number format of the prefill products (TODO F7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillFormat {
+    /// Operands in two f16 parts (about 22 bits): two or three products per multiply.
+    Split,
+    /// Dense products on single f16 operands, routed experts in two products.
+    Dense,
+    /// Single f16 operands everywhere: one product per multiply.
+    F16,
+}
+
+impl PrefillFormat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "0" | "split" => Some(Self::Split),
+            "dense" => Some(Self::Dense),
+            "1" | "f16" => Some(Self::F16),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Dense => "dense",
+            Self::F16 => "f16",
+        }
+    }
+}
+
+static PF_FORMAT: std::sync::OnceLock<PrefillFormat> = std::sync::OnceLock::new();
+
+/// Sets this process's format where `PF_F16` does not name one; before the first use, once.
+pub fn set_prefill_format(f: PrefillFormat) {
+    PF_FORMAT.set(f).expect("the prefill format is already set");
+}
+
+/// The format of this process: `PF_F16` (`0` / `split`, `dense`, `1` / `f16`), else what
+/// [`set_prefill_format`] gave (the server: `f16`), else split (tests, gates, benchmarks).
+pub fn prefill_format() -> PrefillFormat {
+    match std::env::var("PF_F16") {
+        Ok(v) => PrefillFormat::parse(&v).unwrap_or_else(|| panic!("PF_F16 = {v}")),
+        Err(_) => PF_FORMAT.get().copied().unwrap_or(PrefillFormat::Split),
+    }
+}
+
 /// Attention columns scored / attended per round (bounds the per-column scratch: scores, partial sums).
 const ATT_ROUND: u32 = 64;
 /// Bytes of one half of the decoded-weight scratch (largest set: GDN qkvz + beta/alpha).
@@ -104,6 +149,29 @@ args!(PostArgs {
     mixed16: u64,
     mixed_lo: u64
 });
+args!(UpMixArgs {
+    a: u64,
+    b: u64,
+    res: u64,
+    scale: u64,
+    gamma: u64,
+    mixed: u64,
+    mixed16: u64,
+    n: u32,
+    n_pad: u32
+});
+args!(ExpGuArgs {
+    wg: u64,
+    wu: u64,
+    w_stride: u64,
+    items: u64,
+    b: u64,
+    h: u64,
+    row_bytes: u32,
+    k: u32,
+    rows: u32,
+    pad: u32
+});
 args!(CombArgs {
     res: u64,
     outv: u64,
@@ -123,6 +191,28 @@ args!(DeltaArgs {
     ba: u64,
     dt_bias: u64,
     a: u64,
+    o: u64,
+    n: u32,
+    ba_stride: u32,
+    n_all: u32,
+    pad: u32
+});
+args!(GdnPrepArgs {
+    qkv: u64,
+    ba: u64,
+    dt_bias: u64,
+    a: u64,
+    tp: u64,
+    n: u32,
+    ba_stride: u32
+});
+args!(GdnScanArgs {
+    s: u64,
+    qkv: u64,
+    ba: u64,
+    dt_bias: u64,
+    a: u64,
+    tp: u64,
     o: u64,
     n: u32,
     ba_stride: u32,
@@ -271,9 +361,19 @@ pub(super) struct Prefill {
     pre: Kernel,
     mid: Kernel,
     post: Kernel,
+    /// The mixer's up product and `post` in one kernel (`pf_hc_upmix.comp`, TODO F14) with its shape —
+    /// waves per workgroup, token tiles and element tiles per wave, grid x along the elements:
+    /// `PF_HC_FUSE=WG.TN.TI.XI` (`WG.TN` = TI 1, XI 0), single f16 only; `None` = the two kernels.
+    upmix: Option<(Kernel, [u32; 4])>,
+    /// Gate + up + SwiGLU of the routed experts in one kernel (`gemm_expgu_iq4_xs.comp`, TODO F13):
+    /// the default with single f16 where gate and up are IQ4_XS; `None` (`PF_EXP_GU=0`, split, exact
+    /// mode) = two products and `swiglu_pack16`.
+    exp_gu: Option<Kernel>,
     comb: Kernel,
     conv: Kernel,
     delta: Kernel,
+    gdn_prep: Kernel,
+    gdn_scan: Kernel,
     ple_mix: Kernel,
     ple_conv: Kernel,
     mtp_in_batch: Option<Kernel>,
@@ -286,8 +386,15 @@ pub(super) struct Prefill {
     /// Not `PF_ATTN_WMMA=1` (or exact mode): the step's `attn_sparse`. The WMMA kernel matches it to 2.5e-7
     /// but is no faster yet (37.8 vs 39 ms per chunk, TODO 7.7), so it is opt-in.
     attn_f32: bool,
+    /// The indexer scores of a round as one WMMA product (`pf_attn_score.comp`, TODO F6) with split
+    /// queries (the default: the gates read the same as with `attn_score`) or single-f16 queries
+    /// (`PF_ATTN_SCORE=f16`: misses `prefill_vs_steps`); `None` (`PF_ATTN_SCORE=0`, exact mode) = the
+    /// step's `attn_score`, a grid row per column.
+    score_mm: Option<bool>,
     /// Expert GEMM by weight type.
     exp: Vec<(GgmlType, Kernel)>,
+    /// The same kernels without the lo products, for `PF_SINGLE=exp_gu` / `exp_down` (TODO F18).
+    exp1: Vec<(GgmlType, Kernel)>,
     /// Routed experts with exact weights in two products (TODO X1), the default with split operands;
     /// `None` (`PF_INT2=0`, or `PF_F16=1`) = the three split products / one f16 product of `exp`.
     exp_int: Option<ExpInt>,
@@ -296,6 +403,9 @@ pub(super) struct Prefill {
     dense2: bool,
     /// `PF_MOE_MV=1` or exact mode: routed experts through the f32 mat-vec.
     moe_mv: bool,
+    /// The routed experts' inputs have lo tiles, and the scratch is laid out for split operands. Differs
+    /// from `gemm.split` only with `PF_F16=dense`.
+    exp_split: bool,
     pub(super) buf: Buffer,
     /// Debug (`PF_EXACT=1`): every GEMM runs as exact f32 mat-vecs (4 tokens per dispatch) instead, so
     /// the chunk differs from token-by-token decoding only by the order of f32 sums.
@@ -328,7 +438,9 @@ const DENSE_TILES: [(u32, u32); 3] = [(2, 4), (2, 2), (1, 1)];
 
 /// One product of a chunk: weights (type, address, K, rows), their decoded tiles `wt`, the input as f16
 /// tiles `x16` and as f32 `x32` (`xs` floats per token), the output `c` (`cs` floats per token).
+/// `role` is the label of its `gemm_f16` dispatch in a timed recording.
 struct Prod {
+    role: &'static str,
     ty: GgmlType,
     w: u64,
     k: u32,

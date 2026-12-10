@@ -2,6 +2,27 @@
 
 use super::*;
 
+/// Experiments (TODO F18): `PF_SINGLE=a,b` puts these products of a split prefill on one f16 product
+/// (the hi parts alone, the lo terms dropped): a name is a role label without `gemm_f16:` (`qkvz`,
+/// `ssm_out`, `hc_down`, …) or its stem before `_` (`attn` = `attn_q` … `attn_out`, `sh`, `ple`, `mtp`,
+/// `hc`), `exp_gu` / `exp_down` for the routed experts, `all` for every product.
+pub(super) fn single_role(role: &str) -> bool {
+    static S: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let names = S.get_or_init(|| {
+        std::env::var("PF_SINGLE")
+            .map(|v| v.split(',').map(str::to_string).collect())
+            .unwrap_or_default()
+    });
+    let role = role.strip_prefix("gemm_f16:").unwrap_or(role);
+    names.iter().any(|n| {
+        n == "all"
+            || n == role
+            || role
+                .strip_prefix(n.as_str())
+                .is_some_and(|t| t.starts_with('_'))
+    })
+}
+
 impl<'g> Decoder<'g> {
     /// Decode step of a product (nothing in exact mode).
     pub(super) fn pf_dec(&self, r: &mut Recorder<'g>, pf: &Prefill, p: &Prod) {
@@ -13,8 +34,11 @@ impl<'g> Decoder<'g> {
     /// The product itself: the f16 GEMM, or in exact mode f32 mat-vecs over 4 tokens at a time.
     pub(super) fn pf_mul(&self, r: &mut Recorder<'g>, pf: &Prefill, p: &Prod, n: u32) {
         if !pf.exact {
+            pf.gemm.hi_only.set(single_role(p.role));
             pf.gemm
                 .record_mul(r, p.wt, p.rows, p.k, p.x16, p.x16_lo, n, p.c, p.cs);
+            pf.gemm.hi_only.set(false);
+            r.relabel(p.role);
             return;
         }
         for c0 in (0..n as u64).step_by(4) {
@@ -35,6 +59,7 @@ impl<'g> Decoder<'g> {
     /// integer tiles with a scale per super-block and a min term.
     fn dense2<'a>(&self, pf: &'a Prefill, p: &Prod) -> Option<&'a ExpInt> {
         let ok = !pf.exact
+            && !single_role(p.role)
             && pf.dense2
             && p.ty == GgmlType::Q5_K
             && p.k.is_multiple_of(256)
@@ -140,6 +165,7 @@ impl<'g> Decoder<'g> {
             },
         );
         let down = Prod {
+            role: "gemm_f16:hc_down",
             ty: mw.down_ty,
             w: mw.down,
             k: 8192,
@@ -153,6 +179,7 @@ impl<'g> Decoder<'g> {
             cs: LI,
         };
         let up = Prod {
+            role: "gemm_f16:hc_up",
             ty: mw.up_ty,
             w: mw.up,
             k: 256,
@@ -172,6 +199,7 @@ impl<'g> Decoder<'g> {
         if pf.exact {
             self.pf_mul(r, pf, &down, n);
         } else {
+            pf.gemm.hi_only.set(single_role(down.role));
             pf.gemm.record_mul_seg(
                 r,
                 down.wt,
@@ -185,6 +213,8 @@ impl<'g> Decoder<'g> {
                 segs,
                 li_seg(),
             );
+            pf.gemm.hi_only.set(false);
+            r.relabel(down.role);
         }
         r.barrier();
         r.dispatch(
@@ -203,6 +233,30 @@ impl<'g> Decoder<'g> {
             },
         );
         r.barrier();
+        if let Some((kern, [waves, tn, ti, xi])) = &pf.upmix {
+            let n_pad = gemm::pad(n);
+            let (el, tok) = (2048 / (16 * ti), n_pad / (16 * tn));
+            r.dispatch(
+                kern,
+                if *xi != 0 {
+                    [el.div_ceil(*waves), tok, 1]
+                } else {
+                    [tok.div_ceil(*waves), el, 1]
+                },
+                &UpMixArgs {
+                    a: up.wt,
+                    b: up.x16,
+                    res,
+                    scale: a.scale,
+                    gamma: mw.norm,
+                    mixed: a.mixed,
+                    mixed16: a.mixed16,
+                    n,
+                    n_pad,
+                },
+            );
+            return;
+        }
         self.pf_mul(r, pf, &up, n);
         r.barrier();
         r.dispatch(

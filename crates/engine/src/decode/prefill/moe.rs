@@ -2,12 +2,26 @@
 
 use super::*;
 
+/// Push constants of `swiglu_pack16.comp`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SwigluPackArgs {
+    g: u64,
+    u: u64,
+    dst: u64,
+    stride: u32,
+    n: u32,
+    n_pad: u32,
+    kg: u32,
+}
+unsafe impl Args for SwigluPackArgs {}
+
 impl<'g> Decoder<'g> {
     /// MoE block of a chunk: `mixed` → `out`. Router, shared expert and gate logit are GEMMs; the routed
     /// experts run as f32 mat-vecs over the hit lists (slot = token × 8 + hit).
     pub(super) fn pf_moe(&self, r: &mut Recorder<'g>, pf: &Prefill, w: &MoeW, n: u32) {
         let a = &pf.a;
-        let (s, bytes) = moe_s(a.fam, pf_max() as u64, a.wbig, pf.gemm.split);
+        let (s, bytes) = moe_s(a.fam, pf_max() as u64, a.wbig, pf.exp_split);
         assert!(bytes <= a.fam_bytes);
         let (g, mv) = (&pf.gemm, &self.k.mv);
         let mut wb = Bump(a.wbig);
@@ -17,7 +31,8 @@ impl<'g> Decoder<'g> {
         let w_gi = wb.take(pf.gemm.w_scratch(1, 2048));
         let w_sd = wb.take(pf.gemm.w_scratch(2048, FF));
         assert_eq!(wb.0 - a.wbig, moe_weight_bytes(g.split));
-        let mixed = |m: &crate::moe::Mat, rows, wt, c, cs| Prod {
+        let mixed = |role, m: &crate::moe::Mat, rows, wt, c, cs| Prod {
+            role,
             ty: m.ty,
             w: m.addr,
             k: 2048,
@@ -31,12 +46,13 @@ impl<'g> Decoder<'g> {
             cs,
         };
         let first = [
-            mixed(&w.router, 256, w_router, s.logits, 256),
-            mixed(&w.sh_gate, FF, w_sg, s.sg, FF),
-            mixed(&w.sh_up, FF, w_su, s.su, FF),
-            mixed(&w.sh_gate_inp, 1, w_gi, s.sgate, 64),
+            mixed("gemm_f16:router", &w.router, 256, w_router, s.logits, 256),
+            mixed("gemm_f16:sh_gate", &w.sh_gate, FF, w_sg, s.sg, FF),
+            mixed("gemm_f16:sh_up", &w.sh_up, FF, w_su, s.su, FF),
+            mixed("gemm_f16:sh_gin", &w.sh_gate_inp, 1, w_gi, s.sgate, 64),
         ];
         let sd = Prod {
+            role: "gemm_f16:sh_down",
             ty: w.sh_down.ty,
             w: w.sh_down.addr,
             k: FF,
@@ -90,7 +106,14 @@ impl<'g> Decoder<'g> {
             exp_kernel(w.down.ty),
         );
         let (kg, ku, kd) = match kernels {
-            (Some(a), Some(b), Some(c)) if !pf.moe_mv => (a, b, c),
+            (Some(a), Some(b), Some(c))
+                if !pf.moe_mv
+                    && w.gate.stride != 0
+                    && w.up.stride != 0
+                    && w.down.stride != 0 =>
+            {
+                (a, b, c)
+            }
             _ => {
                 // routed experts as f32 mat-vecs over the hit lists (slot = token × 8 + hit)
                 let gu = |m: &crate::moe::Mat| Batch {
@@ -177,7 +200,7 @@ impl<'g> Decoder<'g> {
                 x: a.mixed,
                 slot_of_pair: s.slot_of_pair,
                 dst: s.x16p,
-                lo: if pf.gemm.split { s.x16p_lo } else { 0 },
+                lo: if pf.exp_split { s.x16p_lo } else { 0 },
                 stride: 2048,
                 pairs,
                 kg: 128,
@@ -212,40 +235,92 @@ impl<'g> Decoder<'g> {
             )
         };
         // exact table values with a scale per sub-block, two products (TODO X1), where the type has it
+        // TODO F18: this role on one f16 product while the others stay split
+        let one = |role: &str, m: &crate::moe::Mat| {
+            let k = pf.exp1.iter().find(|e| e.0 == m.ty).map(|e| &e.1);
+            k.filter(|_| mixer::single_role(role))
+        };
         let scaled = |m: &crate::moe::Mat| {
             pf.exp_int
                 .as_ref()
-                .filter(|_| m.ty == GgmlType::IQ4_XS && !int2_off("gu"))
+                .filter(|_| {
+                    m.ty == GgmlType::IQ4_XS && !int2_off("gu") && !mixer::single_role("exp_gu")
+                })
                 .map(|e| &e.iq4_xs)
         };
-        exp(
-            r,
-            scaled(&w.gate).unwrap_or(kg),
-            &w.gate,
-            2048,
-            FF,
-            s.x16p,
-            s.x16p_lo,
-            s.g,
-        );
-        exp(
-            r,
-            scaled(&w.up).unwrap_or(ku),
-            &w.up,
-            2048,
-            FF,
-            s.x16p,
-            s.x16p_lo,
-            s.u,
-        );
-        r.barrier();
-        swiglu(r, s.g, s.u, s.h, pairs * FF);
-        r.barrier();
-        g.record_pack(r, s.h, FF, FF, pairs, s.h16, s.h16_lo);
-        let int2 = pf
-            .exp_int
-            .as_ref()
-            .filter(|_| w.down.ty == GgmlType::Q4_K && !int2_off("down"));
+        // gate + up + SwiGLU in one kernel (TODO F13): the same tiles of h, no f32 gate / up
+        let gu = pf.exp_gu.as_ref().filter(|_| {
+            w.gate.ty == GgmlType::IQ4_XS
+                && w.up.ty == GgmlType::IQ4_XS
+                && w.gate.stride == w.up.stride
+                && exp_fuse(pf.exp_split)
+        });
+        if let Some(k) = gu {
+            r.dispatch(
+                k,
+                [items, FF / 64, 1],
+                &ExpGuArgs {
+                    wg: w.gate.addr,
+                    wu: w.up.addr,
+                    w_stride: w.gate.stride,
+                    items: s.items,
+                    b: s.x16p,
+                    h: s.h16,
+                    row_bytes: w.gate.ty.row_bytes(2048) as u32,
+                    k: 2048,
+                    rows: FF,
+                    pad: 0,
+                },
+            );
+        } else {
+            exp(
+                r,
+                scaled(&w.gate).or(one("exp_gu", &w.gate)).unwrap_or(kg),
+                &w.gate,
+                2048,
+                FF,
+                s.x16p,
+                s.x16p_lo,
+                s.g,
+            );
+            exp(
+                r,
+                scaled(&w.up).or(one("exp_gu", &w.up)).unwrap_or(ku),
+                &w.up,
+                2048,
+                FF,
+                s.x16p,
+                s.x16p_lo,
+                s.u,
+            );
+            r.barrier();
+            match exp_fuse(pf.exp_split) {
+                true => {
+                    let n_pad = gemm::pad(pairs);
+                    r.dispatch(
+                        &self.k.moe.swiglu_pack,
+                        [n_pad * (FF / 16) / 256, 1, 1],
+                        &SwigluPackArgs {
+                            g: s.g,
+                            u: s.u,
+                            dst: s.h16,
+                            stride: FF,
+                            n: pairs,
+                            n_pad,
+                            kg: FF / 16,
+                        },
+                    );
+                }
+                false => {
+                    swiglu(r, s.g, s.u, s.h, pairs * FF);
+                    r.barrier();
+                    g.record_pack_as(r, s.h, FF, FF, pairs, s.h16, s.h16_lo, pf.exp_split);
+                }
+            }
+        }
+        let int2 = pf.exp_int.as_ref().filter(|_| {
+            w.down.ty == GgmlType::Q4_K && !int2_off("down") && !mixer::single_role("exp_down")
+        });
         if let Some(e) = int2 {
             r.dispatch(
                 &e.subsum,
@@ -280,7 +355,16 @@ impl<'g> Decoder<'g> {
                     s: s.hsum,
                 },
             ),
-            None => exp(r, kd, &w.down, FF, 2048, s.h16, s.h16_lo, s.ys),
+            None => exp(
+                r,
+                one("exp_down", &w.down).unwrap_or(kd),
+                &w.down,
+                FF,
+                2048,
+                s.h16,
+                s.h16_lo,
+                s.ys,
+            ),
         }
         r.barrier();
         r.dispatch(

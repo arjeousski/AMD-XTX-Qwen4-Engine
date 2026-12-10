@@ -65,6 +65,16 @@ impl<'g> Recorder<'g> {
         }
     }
 
+    /// Gives the operation recorded last another label in the timings (a role of a shared kernel).
+    /// The recorded commands are unchanged.
+    pub fn relabel(&mut self, label: &'static str) {
+        if self.timed
+            && let Some(l) = self.labels.last_mut()
+        {
+            *l = label;
+        }
+    }
+
     /// Dispatches recorded so far.
     pub fn dispatches(&self) -> usize {
         self.n_dispatch
@@ -136,6 +146,17 @@ impl<'g> Recorder<'g> {
     }
 
     pub fn copy(&mut self, src: &Buffer, src_off: u64, dst: &Buffer, dst_off: u64, size: u64) {
+        self.copy_raw(src.buf, src_off, dst.buf, dst_off, size);
+    }
+
+    pub fn copy_raw(
+        &mut self,
+        src: vk::Buffer,
+        src_off: u64,
+        dst: vk::Buffer,
+        dst_off: u64,
+        size: u64,
+    ) {
         let region = vk::BufferCopy {
             src_offset: src_off,
             dst_offset: dst_off,
@@ -144,7 +165,7 @@ impl<'g> Recorder<'g> {
         unsafe {
             self.gpu
                 .device
-                .cmd_copy_buffer(self.cb, src.buf, dst.buf, &[region])
+                .cmd_copy_buffer(self.cb, src, dst, &[region])
         };
         self.after("copy");
     }

@@ -73,6 +73,29 @@ pub(crate) struct ScoreArgs {
 }
 unsafe impl Args for ScoreArgs {}
 
+/// `pf_attn_score.comp` (TODO F6).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ScoreMmArgs {
+    pub(crate) step: u64,
+    pub(crate) iq16: u64,
+    pub(crate) pooled: u64,
+    pub(crate) score: u64,
+    pub(crate) scale: f32,
+    pub(crate) stride: u32,
+    pub(crate) cols: u32,
+    pub(crate) pad: u32,
+}
+unsafe impl Args for ScoreMmArgs {}
+
+/// `pf_iq16.comp` (TODO F6).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Iq16Args {
+    pub(crate) iq: u64,
+}
+unsafe impl Args for Iq16Args {}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct TopkArgs {
@@ -203,10 +226,11 @@ pub struct AttnCache {
     pub hot: u32,
     /// Device address of the host block of a tiered cache; 0 otherwise.
     pub host: u64,
-    /// Slot cache of a tiered cache (TODO T3, `attn/slots.rs`): blocks it holds (0 = none) and the
-    /// device address of its block.
+    /// Slot cache of a tiered cache (TODO T3, `attn/slots.rs`): blocks it holds (0 = none), the
+    /// device address of its header/buffer block, and optional external `sk`/`sv` planes address.
     pub slots: u32,
     pub slot: u64,
+    pub slot_planes: u64,
 }
 
 /// Smallest ring of a tiered cache: the kernels read a cell from host memory once it is `hot` − 2048
@@ -271,6 +295,7 @@ impl AttnCache {
             host: 0,
             slots: 0,
             slot: 0,
+            slot_planes: 0,
         }
     }
     pub fn tiered(&self) -> bool {

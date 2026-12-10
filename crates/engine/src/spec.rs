@@ -139,11 +139,12 @@ pub struct Config<'a> {
 }
 
 impl Config<'_> {
-    /// Defaults for serving: prompt checkpoints every 2,048 tokens, generation checkpoints every 256,
-    /// up to three parked sequences within the 4 GiB shelf budget.
-    pub const CKPT_EVERY: usize = 2048;
+    /// Defaults for serving: prompt checkpoints every 1,024 tokens, generation checkpoints every 256,
+    /// up to eight parked sequences within the 10 GiB shelf budget (and one of them handed over
+    /// with its host blocks, see [`Session`]).
+    pub const CKPT_EVERY: usize = 1024;
     pub const CKPT_GEN: usize = 256;
-    pub const PARK: usize = 3;
+    pub const PARK: usize = 8;
 }
 
 /// Feeds `prompt` from an empty sequence (token by token: there is no prefill path yet) and produces up

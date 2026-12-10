@@ -137,7 +137,39 @@ fn serve(
 ) -> Result<(), Failure> {
     let t_load = Instant::now();
     let g = Gpu::new().map_err(failure)?;
-    let (dw, _) = engine::weights::load(&g, &w.model, opt.reserve).map_err(failure)?;
+    // Dynamically reserve VRAM for KV caches (10 trunk + 1 MTP), prefill scratch, fixed decoder
+    // buffers (~175 MiB), a MoeCache target (shared with KV slot planes when tiered),
+    // and DEVICE_KEEP.
+    // For ctx > 65536 without explicit KV_HOT, keep a 64K hot ring in VRAM so short-context
+    // requests use full MoeCache capacity and only pay for KV slot planes above ~64K.
+    let hot = if std::env::var_os("KV_HOT").is_some() {
+        engine::attn::kv_hot(opt.ctx, opt.kv_q8)
+    } else if opt.ctx > 65536 {
+        65536
+    } else {
+        opt.ctx
+    };
+    let slots = if hot < opt.ctx {
+        engine::attn::kv_slots(opt.ctx, hot)
+    } else {
+        0
+    };
+    let slot_head_bytes = if slots != 0 {
+        engine::attn::AttnCache::slot_head_bytes(opt.ctx, slots) * 11
+    } else {
+        0
+    };
+    let slot_planes_bytes = if slots != 0 {
+        engine::attn::AttnCache::slot_planes_bytes(opt.kv_q8, slots).next_multiple_of(256) * 11
+    } else {
+        0
+    };
+    let kv_bytes = engine::attn::AttnCache::bytes_hot(opt.ctx, opt.kv_q8, hot) * 11 + slot_head_bytes;
+    let pf_bytes = Decoder::prefill_plan_bytes(opt.ctx);
+    let moe_target = (900u64 << 20).max(slot_planes_bytes + (840 << 20));
+    let dyn_reserve = kv_bytes + pf_bytes + (175 << 20) + moe_target + gpu::DEVICE_KEEP;
+    let reserve = opt.reserve.max(dyn_reserve);
+    let (dw, _) = engine::weights::load(&g, &w.model, reserve).map_err(failure)?;
     let mut dec = match Decoder::with_vision(
         &g,
         &dw,
@@ -146,7 +178,7 @@ fn serve(
         w.cfg.rope_freq_base as f32,
         false,
         opt.kv_q8,
-        engine::attn::kv_hot(opt.ctx, opt.kv_q8),
+        hot,
         opt.vision.is_some(),
     ) {
         Ok(d) => d,
@@ -188,6 +220,21 @@ fn serve(
     if result.is_ok() {
         loaded.store(true, Ordering::Relaxed);
         eprintln!("engine: model loaded in {load_s:.2} s");
+        let n_ring = dec.moe_cache_info().map_or(0, |x| x.3);
+        let gdn_mode = if std::env::var_os("PF_GDN_WMMA").is_some_and(|v| v == "1") {
+            "wmma"
+        } else {
+            "delta"
+        };
+        eprintln!(
+            "engine: ctx {} | kv {} (hot {}, slots {}) | prefill ring {} | gdn {}",
+            opt.ctx,
+            if opt.kv_q8 { "q8" } else { "f16" },
+            hot,
+            slots,
+            n_ring,
+            gdn_mode,
+        );
         // TODO B9: what the load allocated, per buffer class and heap, against the heap budgets
         for l in dec.memory_report(&dw).lines() {
             eprintln!("engine: {l}");
@@ -249,6 +296,9 @@ fn serve(
                 spec::Config::PARK,
             )
         } else {
+            // This request resets the decoder: park the live sequence first so a later
+            // cache_prompt:true request resumes it instead of re-prefilling (SWAP_MIN gate inside).
+            sess.park_live(&mut dec, spec::Config::PARK);
             sess.clear();
             (&mut cold, 0, 0, 0)
         };
@@ -273,6 +323,7 @@ fn serve(
             }
         };
         let cells = tower::cells(&req.images, &rows);
+        let mc_before = dec.moe_cache_stats();
         let r = spec::generate_in(
             w,
             &mut dec,
@@ -308,9 +359,73 @@ fn serve(
                 round_log: round_log.is_some(),
             },
         );
+        if let (Some(b), Some(a)) = (mc_before, dec.moe_cache_stats()) {
+            let d = a.delta(&b);
+            let mut per_layer = String::new();
+            for il in 0..40 {
+                let tot = d.layer_hits[il] + d.layer_misses[il];
+                if tot > 0 {
+                    use std::fmt::Write;
+                    let _ = write!(
+                        per_layer,
+                        " L{}:{:.0}%({}/{})",
+                        il,
+                        100.0 * d.layer_hits[il] as f64 / tot as f64,
+                        d.layer_hits[il],
+                        tot
+                    );
+                }
+            }
+            let slot_tag = if let Some((cur, max, kv_shared, _)) = dec.moe_cache_info() {
+                format!(
+                    " | slots {}/{} ({})",
+                    cur,
+                    max,
+                    if kv_shared { "kv-shared" } else { "shallow" }
+                )
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "moe_cache: hits {} misses {} ({:.1}% hit) | dma {:.1} MiB in {:.2} ms ({} miss runs / {} calls) | lookup {:.2} ms{} |{}",
+                d.hits,
+                d.misses,
+                d.hit_rate() * 100.0,
+                d.dma_bytes as f64 / (1024.0 * 1024.0),
+                d.dma_s * 1000.0,
+                d.miss_runs,
+                d.ensure_calls,
+                d.lookup_s * 1000.0,
+                slot_tag,
+                per_layer,
+            );
+        }
         match r {
             Ok(g) => {
                 let s = &g.stats;
+                let prompt_n = req.prompt.len() - s.reused;
+                let gen_n = g.tokens.len();
+                eprintln!(
+                    "engine: prompt {} decoded / {} cached ({:.1}% hit, {:.1} tok/s) | gen {} ({:.1} tok/s)",
+                    prompt_n,
+                    s.reused,
+                    if req.prompt.is_empty() {
+                        0.0
+                    } else {
+                        100.0 * s.reused as f64 / req.prompt.len() as f64
+                    },
+                    if s.prompt_s > 0.0 {
+                        prompt_n as f64 / s.prompt_s
+                    } else {
+                        0.0
+                    },
+                    gen_n,
+                    if s.gen_s > 0.0 {
+                        gen_n as f64 / s.gen_s
+                    } else {
+                        0.0
+                    },
+                );
                 if let Some(f) = round_log.as_mut() {
                     write_rounds(f, &req.prompt, seed, &g);
                 }

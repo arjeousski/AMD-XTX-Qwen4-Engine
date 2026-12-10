@@ -45,7 +45,11 @@ impl AttnKernels {
                 ])
             };
             let prep = form("attn_prep", kernels::ATTN_PREP, &[(self.mpos != 0) as u32])?;
-            let sparse = form("attn_sparse", kernels::ATTN_SPARSE, &[slots])?;
+            let sparse = form(
+                "attn_sparse",
+                kernels::ATTN_SPARSE,
+                &[slots, super::record::sparse_ahead()],
+            )?;
             // built without a slot cache too (never recorded then)
             let promote = form(
                 "attn_promote",
@@ -269,6 +273,7 @@ impl AttnKernels {
 
     pub fn destroy(self, gpu: &Gpu) {
         let (ring, win, sliced) = (self.ring, self.score_win, self.topk_sliced);
+        let mm = self.iq16.into_iter().chain(self.score_mm);
         let ring = ring.into_iter().flatten().flatten();
         let one = [self.score, self.topk, self.topk_wide, self.combine];
         for k in ring
@@ -277,6 +282,7 @@ impl AttnKernels {
             .chain(one)
             .chain(win)
             .chain(sliced)
+            .chain(mm)
         {
             gpu.destroy_kernel(k);
         }

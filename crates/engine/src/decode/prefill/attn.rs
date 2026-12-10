@@ -24,11 +24,11 @@ impl<'g> Decoder<'g> {
         // decoded weights, back to back
         let mut wb = Bump(a.wbig);
         let mats = [
-            (&w.q, 8192u32, s.qf),
-            (&w.k, 512, s.kf),
-            (&w.v, 512, s.vf),
-            (&w.ik, 128, s.ikf),
-            (&w.iq, 512, s.iqf),
+            (&w.q, 8192u32, s.qf, "gemm_f16:attn_q"),
+            (&w.k, 512, s.kf, "gemm_f16:attn_k"),
+            (&w.v, 512, s.vf, "gemm_f16:attn_v"),
+            (&w.ik, 128, s.ikf, "gemm_f16:attn_ik"),
+            (&w.iq, 512, s.iqf, "gemm_f16:attn_iq"),
         ];
         let wa: Vec<u64> = mats
             .iter()
@@ -39,6 +39,7 @@ impl<'g> Decoder<'g> {
             .iter()
             .zip(&wa)
             .map(|(m, &d)| Prod {
+                role: m.3,
                 ty: m.0.ty,
                 w: m.0.addr,
                 k: 2048,
@@ -53,6 +54,7 @@ impl<'g> Decoder<'g> {
             })
             .collect();
         let out = Prod {
+            role: "gemm_f16:attn_out",
             ty: w.out.ty,
             w: w.out.addr,
             k: 4096,
@@ -104,6 +106,11 @@ impl<'g> Decoder<'g> {
             },
         );
         r.barrier();
+        if let Some(split) = pf.score_mm {
+            // the rounds read the indexer queries as f16 tiles (nothing else reads them)
+            self.k.attn.record_iq16(r, s.iq, nr, split);
+            r.barrier();
+        }
         // only the real tokens wrote cells and attend (the padding's rows keep whatever they held)
         for b in 0..nr.div_ceil(ATT_ROUND) {
             let cols = ATT_ROUND.min(nr - b * ATT_ROUND);
@@ -111,18 +118,32 @@ impl<'g> Decoder<'g> {
             let rstep = step + PS_ROUND + 16 * b as u64;
             // complete blocks at the round's last position
             let nv = (pos0 + b * ATT_ROUND + cols) / 4;
-            r.dispatch(
-                &self.k.attn.score,
-                [nv.div_ceil(64).max(1), cols, 1],
-                &ScoreArgs {
-                    step: rstep,
-                    iq: s.iq + c0 * 512 * 4,
-                    pooled: cache.pooled(),
-                    score: s.score,
-                    scale: 1.0 / (128f32).sqrt(),
-                    stride: blocks,
-                },
-            );
+            if let Some(split) = pf.score_mm {
+                self.k.attn.record_score_mm(
+                    r,
+                    rstep,
+                    s.iq + c0 * 512 * 4,
+                    cache.pooled(),
+                    s.score,
+                    blocks,
+                    nv,
+                    cols,
+                    split,
+                );
+            } else {
+                r.dispatch(
+                    &self.k.attn.score,
+                    [nv.div_ceil(64).max(1), cols, 1],
+                    &ScoreArgs {
+                        step: rstep,
+                        iq: s.iq + c0 * 512 * 4,
+                        pooled: cache.pooled(),
+                        score: s.score,
+                        scale: 1.0 / (128f32).sqrt(),
+                        stride: blocks,
+                    },
+                );
+            }
             r.barrier();
             self.k.attn.record_topk_tier(
                 r,

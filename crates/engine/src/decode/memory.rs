@@ -146,6 +146,9 @@ impl<'g> Decoder<'g> {
         for b in &self.hosts {
             add("K/V history (host)", b);
         }
+        for b in &self.host_spare {
+            add("K/V history (host, spare)", b);
+        }
         for b in &self.slotbufs {
             add("K/V slots", b);
         }
@@ -166,6 +169,12 @@ impl<'g> Decoder<'g> {
         let e = self.elog_bytes();
         if e > 0 {
             rows.push(("expert log", Heap::Host, e));
+        }
+        if let Some(mc) = &self.moe_cache {
+            let (dev, bar, host) = mc.memory_bytes();
+            rows.push(("MoE cache pool", Heap::Device, dev));
+            rows.push(("MoE cache ptrs", Heap::Bar, bar));
+            rows.push(("MoE cache ids", Heap::Host, host));
         }
         if let Some(p) = &self.pf {
             let (scratch, bar) = p.bytes();

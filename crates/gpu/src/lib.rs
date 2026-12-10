@@ -1,4 +1,5 @@
-//! Vulkan compute layer for exactly one device: the RX 7900 XTX (RADV, gfx1100).
+//! Vulkan compute layer for one RDNA3 card under RADV; developed and tested on the RX 7900 XTX
+//! (Navi31, gfx1100) only.
 //!
 //! Design (see `research/05-memory-plan.md`):
 //! - One compute-only queue, one thread. [`Gpu`] is neither `Send` nor `Sync`.
@@ -10,7 +11,7 @@
 //! - Commands are recorded once ([`Recorder`]) and may be replayed; optional timestamps after every
 //!   dispatch give a per-kernel time breakdown.
 
-use ash::vk;
+pub use ash::vk;
 use std::ffi::CStr;
 use std::fmt;
 use std::marker::PhantomData;
@@ -21,8 +22,10 @@ pub mod kernels {
 }
 
 mod memory;
+mod pick;
 pub use memory::*;
 mod exec;
+pub use exec::ReusableCmd;
 mod staging;
 pub use staging::*;
 mod record;
@@ -40,7 +43,7 @@ pub enum Error {
     },
     /// The Vulkan loader could not be opened.
     Loader(String),
-    /// No RX 7900 XTX among the physical devices.
+    /// No RDNA3 card (RADV Navi31, Navi32 or Navi33) among the physical devices.
     NoDevice,
     /// The device has no compute-only queue family.
     NoComputeQueue,
@@ -61,7 +64,10 @@ impl fmt::Display for Error {
         match self {
             Error::Vk { call, result } => write!(f, "{call} failed: {result:?}"),
             Error::Loader(e) => write!(f, "cannot load the Vulkan loader: {e}"),
-            Error::NoDevice => write!(f, "no AMD Radeon RX 7900 XTX found"),
+            Error::NoDevice => write!(
+                f,
+                "no RDNA3 Radeon card found (RADV NAVI31, NAVI32 or NAVI33)"
+            ),
             Error::NoComputeQueue => write!(f, "no compute-only queue family"),
             Error::NoMemoryType(h) => write!(f, "no memory type for heap {h:?}"),
             Error::OutOfBudget { heap, need, free } => write!(
@@ -146,6 +152,7 @@ pub struct Gpu {
     pub device: ash::Device,
     pdev: vk::PhysicalDevice,
     queue: vk::Queue,
+    dma_queue: vk::Queue,
     pub queue_family: u32,
     cmd_pool: vk::CommandPool,
     query_pool: vk::QueryPool,
@@ -202,7 +209,7 @@ impl std::ops::AddAssign for HostClock {
 }
 
 impl Gpu {
-    /// Opens the RX 7900 XTX with a compute-only queue.
+    /// Opens the RDNA3 card (developed on the RX 7900 XTX) with a compute-only queue.
     pub fn new() -> Result<Gpu> {
         unsafe {
             let entry = ash::Entry::load().map_err(|e| Error::Loader(e.to_string()))?;
@@ -215,17 +222,7 @@ impl Gpu {
                     None,
                 )
                 .ctx("vkCreateInstance")?;
-            let pdev = instance
-                .enumerate_physical_devices()
-                .ctx("vkEnumeratePhysicalDevices")?
-                .into_iter()
-                .find(|&p| {
-                    let pr = instance.get_physical_device_properties(p);
-                    CStr::from_ptr(pr.device_name.as_ptr())
-                        .to_string_lossy()
-                        .contains("7900 XTX")
-                })
-                .ok_or(Error::NoDevice)?;
+            let pdev = pick::rdna3(&instance)?;
             let props = instance.get_physical_device_properties(pdev);
             let name = CStr::from_ptr(props.device_name.as_ptr())
                 .to_string_lossy()
@@ -266,10 +263,15 @@ impl Gpu {
                 exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
             }
 
-            let prio = [1.0f32];
+            let n_queues = if qf[queue_family as usize].queue_count >= 2 {
+                2
+            } else {
+                1
+            };
+            let prio = [1.0f32, 0.5f32];
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(queue_family)
-                .queue_priorities(&prio)];
+                .queue_priorities(&prio[..n_queues])];
             let f10 = vk::PhysicalDeviceFeatures::default()
                 .shader_int64(true)
                 .shader_int16(true)
@@ -316,6 +318,11 @@ impl Gpu {
                 .create_device(pdev, &dci, None)
                 .ctx("vkCreateDevice")?;
             let queue = device.get_device_queue(queue_family, 0);
+            let dma_queue = if qf[queue_family as usize].queue_count >= 2 {
+                device.get_device_queue(queue_family, 1)
+            } else {
+                queue
+            };
             let cmd_pool = device
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
@@ -358,6 +365,7 @@ impl Gpu {
                 device,
                 pdev,
                 queue,
+                dma_queue,
                 queue_family,
                 cmd_pool,
                 query_pool,

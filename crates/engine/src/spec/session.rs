@@ -18,6 +18,13 @@ use super::*;
 /// ([`Decoder::park`]): when a request shares little with the live sequence (another conversation, a
 /// sub-agent, a rewritten history) the live one is parked instead of lost, and a request that
 /// continues a parked one gets it back for the cost of a copy.
+///
+/// With a tiered K/V cache (contexts above 131072) a live sequence longer than the ring is not
+/// copied: it takes the decoder's host blocks along and gives them back when it returns (TODO T5,
+/// [`Decoder::park`]), for the cost of a ring refill. Such blocks are whole planes (2,992 MiB for
+/// the 11 caches at 262144) whatever the sequence's length, so the shelf holds one sequence of this
+/// kind at most, outside the byte budget below: the engine then has two sets of host blocks, the
+/// decoder's and the parked one's (or a spare set once the parked one is back).
 #[derive(Default)]
 pub struct Session {
     /// Every token of the last sequence with a known id.
@@ -52,8 +59,10 @@ impl Shelved {
 /// 12.7 KB per token; a prefill chunk decodes about 2,400 tokens per second).
 pub(super) const SWAP_MIN: usize = 1024;
 
-// Includes parked token IDs, checkpoint buffers and the packed attention caches.
-const PARK_BUDGET: u64 = 4 << 30;
+// Includes parked token IDs, checkpoint buffers and the packed attention caches (of a handed-over
+// sequence the pooled keys); not the host blocks of a handed-over sequence, of which the shelf
+// holds one set.
+const PARK_BUDGET: u64 = 10 << 30;
 
 impl Session {
     pub(super) fn make_room(
@@ -62,10 +71,18 @@ impl Session {
         limit: usize,
         bytes: u64,
         keep: Option<u64>,
+        handed: bool,
     ) -> bool {
         let protected = self.shelf.iter().find(|s| Some(s.used) == keep);
         if bytes + protected.map_or(0, Shelved::bytes) > PARK_BUDGET {
             return false;
+        }
+        // One handed-over sequence at most: an older one goes, and its host blocks are the spare
+        // ones the decoder goes on with.
+        while handed
+            && let Some(i) = (self.shelf.iter()).position(|s| s.p.handed() && Some(s.used) != keep)
+        {
+            dec.unpark_drop(self.shelf.remove(i).p);
         }
         // The protected sequence is about to leave the shelf.
         while self.parked_bytes() + bytes > PARK_BUDGET
@@ -88,6 +105,45 @@ impl Session {
         self.np = 0;
     }
 
+    /// Moves the live sequence to host memory before a request that resets the decoder
+    /// (`cache_prompt: false`) loses it: a later request sharing its prefix unparks it instead
+    /// of re-prefilling. Returns whether the sequence was parked; the caller must
+    /// [`Session::clear`] either way, because after the reset the bookkeeping no longer matches
+    /// what the decoder holds.
+    pub fn park_live(&mut self, dec: &mut Decoder, limit: usize) -> bool {
+        let fed = self.fed;
+        let mut st = Stats::default();
+        if fed < SWAP_MIN {
+            return false;
+        }
+        // A parked sequence resumes at checkpoints only, so give its end one first.
+        let mtp_tok = self.spec.then(|| self.seq[fed]);
+        if checkpoint(dec, &mut st, fed, mtp_tok, fed).is_err() {
+            return false;
+        }
+        if dec.checkpoint_at(fed as u32) != Some(fed as u32) {
+            return false; // no host memory for the end checkpoint
+        }
+        let bytes = dec.park_size(fed as u32) + u64::from(fed as u32) * 4;
+        if !self.make_room(dec, limit, bytes, None, dec.parks_handed(fed as u32)) {
+            return false;
+        }
+        self.clock += 1;
+        match dec.park(fed as u32) {
+            Ok(p) => {
+                self.shelf.push(Shelved {
+                    seq: self.seq[..fed].to_vec(),
+                    spec: self.spec,
+                    p,
+                    used: self.clock,
+                });
+                true
+            }
+            // No host memory (or another failure): the live sequence is lost as before.
+            Err(_) => false,
+        }
+    }
+
     /// Releases the parked sequences. Call it before the decoder is destroyed.
     pub fn destroy(mut self, dec: &mut Decoder) {
         for s in self.shelf.drain(..) {
@@ -95,9 +151,15 @@ impl Session {
         }
     }
 
-    /// Host bytes of the parked sequences.
+    /// Host bytes of the parked sequences, without the host blocks of a handed-over one
+    /// ([`Session::parked_host_bytes`]).
     pub fn parked_bytes(&self) -> u64 {
         self.shelf.iter().map(Shelved::bytes).sum()
+    }
+
+    /// Bytes of the host blocks that handed-over sequences hold (TODO T5).
+    pub fn parked_host_bytes(&self) -> u64 {
+        self.shelf.iter().map(|s| s.p.host_bytes()).sum()
     }
 }
 
