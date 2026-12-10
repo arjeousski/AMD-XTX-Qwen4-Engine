@@ -22,10 +22,19 @@ plan, frozen here). Tags follow `TODO.md` conventions: `host` = no GPU needed ·
 - [ ] XT4 `card` **Depth-prefill mystery** (carried, parked): XT prefill drops
   3,255 → 2,368 tok/s from short to 128K (−27 %, post-merge) while XTX stays flat; residency and
   tiering ruled out. No prefill profiler exists (`bench.rs`: "no prefill path yet").
-  Cheap zero-code first step: `PF_MAX_TOK=4096` probe at depth (F-section item).
+  **attn_score ruled out (scout verification, 2026-12-09):** upstream F6b's split WMMA scoring
+  (`pf_attn_score.comp`; `PF_ATTN_SCORE` unset → split) has been the default since `c6529f7`,
+  which predates our branch point — present at merge-base `05c19f9`, no XT-side override, and the
+  depth ratio is unchanged pre/post-merge. XTX's post-F6b depth curve is only −5 % (4,200 / 4,082 /
+  3,976 at 6K/63K/123K; `long128k` endpoint 3,322 → 3,800); XT's −27 % is something else. Remaining
+  suspects from F6c's own residual: `attn_sparse` (~38 ms/1024 tok at depth, F9) and `attn_prep`
+  (~10 ms), the GDN chunk scan, or XT-specific PCIe / host-KV reads at depth. Zero-code probes, one
+  cycle: `PF_ATTN_SCORE=0` A/B (quantifies the score kernel's residual cost on XT),
+  `PF_MAX_TOK=4096` at depth (chunk-size hypothesis; F21: `pf_gdn_delta` slows per token with the
+  chunk), `PF_ATTN_WMMA=1` (WMMA sparse path, `pf_attn_q8`).
   Biggest remaining TTFT item: 54.1 s at 128K (ctx 262144) vs 0.62 s short.
   External claim to verify before investing: "Avalon" reports 6,258 tok/s prefill on the
-  same GPU (vs our 3,110–3,255 short / 2,286–2,435 at 128K; their cited 2,817 baseline
+  same GPU (vs our 3,110–3,255 short / 2,286–2,368 at 128K; their cited 2,817 baseline
   matches no current measurement). If real, prefill has ~2× kernel-level headroom and the
   P-section's 5–8 % ceiling for compiler/hipBLASLt work is too pessimistic; the
   chunk-size hypothesis tests with the PF_MAX_TOK probe above.
