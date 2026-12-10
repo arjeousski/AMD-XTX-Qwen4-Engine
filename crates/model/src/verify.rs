@@ -46,6 +46,19 @@ const CENSUS: [(GgmlType, usize); 9] = [
     (GgmlType::IQ4_NL, 1),
 ];
 
+/// The hybrid layout this branch serves: stock part-1 plus the BF16 n-gram table as part-2.
+/// Identical to [`CENSUS`] except `per_layer_token_embd.weight` is BF16 instead of IQ4_NL.
+const CENSUS_NGRAM: [(GgmlType, usize); 8] = [
+    (GgmlType::F32, 335),
+    (GgmlType::Q8_0, 302),
+    (GgmlType::Q6_K, 81),
+    (GgmlType::IQ4_XS, 80),
+    (GgmlType::Q5_K, 48),
+    (GgmlType::Q4_K, 40),
+    (GgmlType::BF16, 25),
+    (GgmlType::F16, 1),
+];
+
 /// Which MTP block the first shard carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MtpRevision {
@@ -82,7 +95,8 @@ fn spell(counts: &[(GgmlType, usize)]) -> String {
 }
 
 /// Refuses a file whose quantisation is not UD-IQ4_XS: by `general.file_type`, and by the number
-/// format of every tensor, since the kernels are written for exactly these.
+/// format of every tensor, since the kernels are written for exactly these. Accepts both the stock
+/// [`CENSUS`] and this branch's hybrid [`CENSUS_NGRAM`] layout.
 pub fn check(m: &Model) -> Result<()> {
     let not_it = "not the Unsloth UD-IQ4_XS quantisation this engine runs";
     let ft = m.kv_u64("general.file_type")?;
@@ -92,11 +106,12 @@ pub fn check(m: &Model) -> Result<()> {
         )));
     }
     let have = census(m);
-    if have != CENSUS {
+    if have != CENSUS && have != CENSUS_NGRAM {
         return Err(Error(format!(
-            "{not_it}: its tensors are {}, expected {}",
+            "{not_it}: its tensors are {}, expected {} (stock) or {} (hybrid n-gram part-2)",
             spell(&have),
-            spell(&CENSUS)
+            spell(&CENSUS),
+            spell(&CENSUS_NGRAM)
         )));
     }
     Ok(())

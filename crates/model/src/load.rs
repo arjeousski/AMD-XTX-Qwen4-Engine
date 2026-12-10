@@ -120,8 +120,7 @@ impl Weights {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Weights> {
         let model = Model::open(path)?;
         let cfg = Config::from_gguf(&model)?;
-        // Skipped on this branch: the served model is a hybrid UD-IQ4_XS layout (stock part-1 +
-        // the BF16 n-gram table as part-2) that upstream's tensor census does not describe.
+        crate::verify::check(&model)?;
         let layers = (0..cfg.n_layer)
             .map(|il| layer(&model, &cfg, il))
             .collect::<Result<Vec<_>>>()?;
