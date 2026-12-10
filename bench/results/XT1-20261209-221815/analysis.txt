@@ -1,0 +1,13 @@
+round entries (filtered): 432 of 432
+    bucket  count  round_ms  verify_ms  draft_ms
+   1-25        25    15.118     13.634     1.458
+  26-50        25    11.843     10.610     1.206
+  51-100       50    12.580     11.306     1.250
+ 101-200      100    12.615     11.360     1.233
+ 201-400      200    12.169     10.933     1.216
+ 401-432       32    12.285     11.067     1.190
+
+first 100 vs rest   round_ms: 13.030 vs 12.315  (delta +0.716 ms)
+first 100 vs rest  verify_ms: 11.714 vs 11.074  (delta +0.640 ms)
+first 100 vs rest   draft_ms: 1.291 vs 1.219  (delta +0.073 ms)
+tokens: 1024 over 432 rounds (2.37 tok/round)

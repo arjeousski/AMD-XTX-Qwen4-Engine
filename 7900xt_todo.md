@@ -6,15 +6,13 @@ plan, frozen here). Tags follow `TODO.md` conventions: `host` = no GPU needed ·
 
 ## Open
 
-- [ ] XT1 `card` **Confirm the expert-DMA cold-start storm in serving config.** Serve
-  `long128k` with `--round-log`; compare per-round ms of the first ~100 rounds against
-  later ones. The example's numbers are pessimistic (331-slot MoeCache vs serving's
-  580); the storm costs ensure Δ +2,360 µs/round cold there (B8-20261209-212817).
-  Gates XT2.
-- [ ] XT2 `card` **Pre-warm MoeCache across the prefill→decode transition** — only if
-  XT1 confirms. Seed the cache from prefill's ring-ahead expert streaming, or run dummy
-  `ensure`s at decode start; measure per `bench/PROTOCOL.md`. Ceiling ~3–6 % of early
-  deep-decode rounds (~1–1.5 ms/round for the first ~100 rounds after a deep prefill).
+- [ ] XT2 `card` **Pre-warm MoeCache across the prefill→decode transition** — XT1
+  confirmed the storm in serving config (rounds 1–25 at 15.12 ms vs ~12.2 steady,
+  +0.72 ms first-100 mean; `bench/results/XT1-20261209-221815/`). Seed the cache from
+  prefill's ring-ahead expert streaming or run dummy `ensure`s at decode start; measure
+  per `bench/PROTOCOL.md`. Ceiling ≈ +72 ms spike per deep transition (~2 % of a
+  1024-token generation, ~8–9 % of a 200-token one). Serving cache is 245 kv-shared
+  slots — smaller than the example's 331, so example numbers understate the miss cost.
   Every risky change gets a switch and keeps the plain path (TODO.md rules).
 - [ ] XT3 `host` **`round_profile` fidelity.** Align the example's reserve / MoeCache
   sizing with serving's `dyn_reserve` so expert numbers stop being pessimistic: example
@@ -65,3 +63,15 @@ plan, frozen here). Tags follow `TODO.md` conventions: `host` = no GPU needed ·
   Dropped per owner; do not re-litigate. The new upstream kernel gates `hc_upmix` + `i8_gemm`
   pass on XT. Fixtures provisioned: `~/Tiel/prompts/{long,reason,doc}.txt` copied from
   `bench/workloads/long128k.txt`.
+- XT1 confirmed (`bench/results/XT1-20261209-221815/`): fresh instance, serving cmdline +
+  `--round-log`, one long128k request (1024 tokens, 432 rounds). Rounds 1–25 mean
+  15.118 ms (verify 13.634) vs ~12.2 steady (201–432); first-100 vs rest +0.716 round /
+  +0.640 verify / +0.073 draft — the window/ensure path carries it, matching B8. Whole-gen
+  moe_cache: 93.9 % hit, 1,779 MiB DMA in 299 ms (610 miss runs / 1,296 calls).
+- Post-merge serving layout drift (XT1 memory report): prefill scratch shrank ~400 → 232 MiB
+  (fused kernels), freeing VRAM that promoted layer 15 to the device — spill set is now
+  [19, 20, 24] (37/40 resident), MoeCache pool 586.6 MiB = 361 slots at load, 245 when KV
+  slots are shared (deep prompts), prefill ring 1, vision tower fully host-streamed (0 of
+  850 MiB on card, 229 of the 232 MiB scratch). README cells corrected. The spec-3 entry's
+  "depth steals slots/ring" attribution is superseded: spec 2 shows the same 361 slots /
+  ring 1 — config-driven, not depth-driven; the spec-3 verdict stands on its measurements.
