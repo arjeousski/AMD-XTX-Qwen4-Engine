@@ -132,6 +132,7 @@ VARIANTS = {
     "notopk": {"env": {"TOPK_ONE": "0"}},
     "nostage": {"env": {"PF_STAGE": "0"}},
     "extc": {"env": {"MOE_EXT_C": "1"}},  # XT37: adopted default-ON; variant now equals control
+    "kvhalf": {"env": {"KV_HOT": "32768", "MOE_TARGET_MIB": "1400"}},  # XT51: ring 64K->32K, pool ~680->~905
     "spec0": {"args": ["--spec", "0"]},
 }
 PROFILES = {
