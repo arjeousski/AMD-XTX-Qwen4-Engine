@@ -131,6 +131,7 @@ VARIANTS = {
     "nork": {"env": {"MOE_RING_KEEP": "0"}},
     "notopk": {"env": {"TOPK_ONE": "0"}},
     "nostage": {"env": {"PF_STAGE": "0"}},
+    "extc": {"env": {"MOE_EXT_C": "1"}},  # XT37: adopted default-ON; variant now equals control
     "spec0": {"args": ["--spec", "0"]},
 }
 PROFILES = {
