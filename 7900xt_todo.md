@@ -53,13 +53,23 @@ High-level log of every XT probe; detail and method notes live in the entries be
   tb256 cites different symbols from the same header (similarity 0.12–0.58). Selection width is
   load-bearing for retrieval grounding; lower TB = TTFT-vs-quality trade, not free speed. Closes
   XT35 item 7 — **item 6 (GEMM form autotuning) is the only live grab-bag candidate left**. See XT35-7.
-- **XT42** finer ring-copy semaphore gating (2026-12-11): **measured — positive, gated `MOE_SEM_FINE=1`**
-  (off by default). Each spill layer's ring moe becomes its own compute chunk; the next copy into a
+- **XT42** finer ring-copy semaphore gating (2026-12-11): **measured — positive; adopted 2026-12-11 as default-ON** (`MOE_SEM_FINE=0` opts out). Each spill layer's ring moe becomes its own compute chunk; the next copy into a
   reused slot starts as soon as the previous holder's moe reads it (was: whole-chunk signal). Same-window
   A/B, cold: p-deep chunk mean 739.5→698.7 ms (**−5.5 %**), p-250k 962.9→923.6 (**−4.1 %**); base
   reproduces XT40 within 0.1 %; **text IDENTICAL** both payloads. Captures most of the ≤7 % residual
   stall without touching spill sets or budgets. **XT43 not pursued** (its precondition — XT42 proving
   insufficient — fails). See XT42/XT43.
+- **XT49** repo compliance pass + XT42 adoption (2026-12-11): fmt/clippy/lint-lines debt cleared —
+  clippy workspace-clean via 9 fixes, lint-lines baseline frozen (15 entries), fmt pass on 11 files
+  (`lib.rs` left: parallel WIP). `cargo test --workspace --release`: **111 passed, 3 failed** — all
+  pre-existing env items (parity mode A open item; vs_ggml IQ4_NL coverage gap; real_model dump
+  drift). XT42 fine gating is now the serving default: main reloaded on `4187a253`, cold p-deep
+  TEXT IDENTICAL. See XT49.
+- **XT48** GEMM form landscape sweep (2026-12-11, closes XT35 item 6): **measured — flat, no
+  autotuning**. Zero-build env sweep of the F15 form space on cold p-deep (one config per load):
+  all seven single-axis variants (wm2/4/8, ahead4/8, xrows1, expw1) are −0.3…−0.6 % vs default and
+  text IDENTICAL everywhere — the default form is already optimal; a load-time autotuner's ceiling
+  ≈ 0. **The XT35 grab-bag is fully closed.** See XT48.
 
 ## Open
 
@@ -442,6 +452,9 @@ High-level log of every XT probe; detail and method notes live in the entries be
     upstream 358/365/228/400), fmt diffs in 9 files (upstream verified fmt-clean via worktree),
     clippy `type_complexity` at `step.rs:226` (XT code). Cleanup is entangled with the WIP-knob
     keep/drop decision (5 of the 9 fmt-dirty files carry WIP changes).
+    **(2026-12-11: resolved by the XT49 pass — fmt on 11 committed files, clippy workspace-clean,
+    lint-lines baseline frozen; remaining: `lib.rs:35` fmt blocked on parallel-session WIP, plus the
+    3 pre-existing test failures listed under XT49.)**
   * Ops lesson: sharing `CARGO_TARGET_DIR` between the main tree and an `origin/master` worktree
     corrupted cargo's fingerprint state (phantom E0425 "cannot find function" errors for functions
     that exist in source, after the worktree build); fixed with a full `cargo clean` + rebuild.
@@ -1022,7 +1035,7 @@ promote/sparse path (needs another engine-down window).
   while both fought for VRAM. Before re-running a probe, confirm the box is quiet (`ps` for engines +
   recent files in `~/xt-probes/`); mixed-pool registration lines in one stream log are the tell.
 
-### XT35 — async/overlap grab-bag from the GPU-idle review (2026-12-10, **to try**)
+### XT35 — async/overlap grab-bag from the GPU-idle review (2026-12-10; **fully closed 2026-12-11 — every item measured or rejected**)
 
 Context: `Gpu::run()`/`run_reusable()` submit and spin-wait their fences, so every path built on
 them serializes host and GPU. The async machinery exists (`submit_async`, separate `dma_queue`,
@@ -1052,7 +1065,8 @@ order (item 5 from the original list — sustained-clock/power-cap check — **s
    KV history, expert arenas). Verify with existing `HostTimes` (`write_s`/`sync_s`).
 6. **GEMM form autotuning at load**: F15 product forms / `exp_ahead` / `PF_HC_FUSE` variants are
    env-selected today; shapes are fixed at runtime, so bench the form space once at load and
-   pick per-shape winners (accuracy-neutral, same kernels).
+   pick per-shape winners (accuracy-neutral, same kernels). **(2026-12-11 measured — flat
+   landscape; no autotuning needed, see XT48.)**
 7. **`TOP_BLOCKS` quality/speed curve**: attended blocks per query is a compile-time constant
    (128×64 cells). Sweep 96/64 on long payloads with a quality gate (token agreement vs 128),
    not tok/s alone. **(2026-12-11 measured — keep 512; quality gate failed, see XT35-7.)**
@@ -1081,7 +1095,8 @@ exposure is small because decode misses are negligible post-warmup (XT39 ledger:
 ring re-stream + ~0.5%; warm decode = levels-matrix max 231.7 tok/s) — structural fencing cost
 remains but the idle it removes is mostly gone; **item 2** (round-to-round expert prefetch): residual
 target is the L15/L19 non-ring miss sets, but warm decode already sits at the matrix max → low
-expected value, and it carries the pending-slot fencing complexity. **Item 6** (GEMM form autotuning at load) remains the only live candidate — **item 7**
+expected value, and it carries the pending-slot fencing complexity. **Item 6** (GEMM form autotuning at load) was measured 2026-12-11 and closed (flat form
+landscape, see XT48) — **the grab-bag is now fully closed**; **item 7**
 (TOP_BLOCKS quality/speed curve) was measured 2026-12-11 and closed (keep 512; quality gate failed,
 see XT35-7); item 3 (async tier copies) is small per the trace (tier ≤0.7% of prefill wall);
 item 8 (vision ∥ text prefill) is moot for text-only serving.
@@ -1586,7 +1601,7 @@ top priority **and** a retrieval-quality eval exists to gate it; any future swee
 Artifacts: `~/xt-probes/bin-tb{512,384,256}` (baseline sha `61f5bea3…` restored into
 `target/release/`), `~/xt-probes/xt47-*-t0.json`, `bench/results/xt47-*.jsonl`. Yaml untouched.
 
-### XT42 — finer semaphore granularity for ring copies (2026-12-11; **measured — positive, gated `MOE_SEM_FINE=1`**)
+### XT42 — finer semaphore granularity for ring copies (2026-12-11; **measured — positive; adopted default-ON 2026-12-11**)
 
 - **Observation**: the tightest cover window in the prefill ring pipeline is the
   adjacent spill pair L19/L20. L20's copy (`dma[2]`, 428 MiB ≈ 54 ms at ceiling rate)
@@ -1630,12 +1645,13 @@ max 858→824 ms; 250k max 1,398→1,369). **Text IDENTICAL** on both payloads (
 128/512 completion tokens; finish=length). The gain matches the item's premise: most of the ≤7 %
 residual stall was gate lateness, not DMA rate.
 
-**Verdict: positive — kept in tree behind `MOE_SEM_FINE=1` (inert by default).** Serving envs
-untouched; adopting is a one-line env addition per entry if wanted. n=1 A/B pair — a reversed-order
-confirmation is available but the margin (−4…−5.5 % vs ≤0.3 % drift) plus the XT40 cross-check make
-reversal unlikely. Main now runs the gated build with the gate off (behaviourally identical to the
-baseline binary). Artifacts: `~/xt-probes/xt42-{base,fine}.{log,out}`, `bin-semfine` (sha
-`84b61966…`), `run.rs.bak-xt42`.
+**Verdict: positive — adopted 2026-12-11 as the serving default** (user decision): the gate is
+inverted in `run.rs` — fine gating is ON unless `MOE_SEM_FINE=0`. Rebuilt (binary `4187a253…`,
+saved `~/xt-probes/bin-finedefault`), main reloaded, cold p-deep on the main entry: **TEXT
+IDENTICAL** to the A/B base arm (590 chars / 128 tok / finish=length), health OK. No yaml change
+needed — no env set means default-on. n=1 A/B pair; the margin (−4…−5.5 % vs ≤0.3 % drift) plus
+the XT40 cross-check made reversal unlikely. Artifacts: `~/xt-probes/xt42-{base,fine}.{log,out}`,
+`bin-semfine` (sha `84b61966…`), `bin-finedefault`, `run.rs.bak-xt42`.
 
 ### XT43 — evaluate spreading the spill set (2026-12-11, **not pursued — XT42 precondition not met**)
 
@@ -1660,3 +1676,72 @@ on the first condition: XT42 captured −4…−5.5 % of prefill wall without to
 second condition was already argued negative (XT6: promoting a spill layer is net-negative on decode;
 pool −264 slots on the steep curve). Spill set {15,19,20,24} stays as is, consistent with the
 XT15/XT23 KEEP-static decisions. Closed without probes.
+
+### XT48 — GEMM form landscape sweep (XT35 item 6) (2026-12-11, **measured — flat; no autotuning**)
+
+**Method — zero builds.** The whole F15 form space is reachable via env on the current binary
+(`PF_GEMM_WM` ∈ {1,2,4,8}, `PF_GEMM_XROWS` ∈ {0,1}, `PF_GEMM_AHEAD` ∈ {0,2,4,8,16}, plus
+`PF_EXP_WAHEAD`; the `gemm.rs` Form doc says "Every form gives the same bits"). One config per
+process load (env is fixed at spawn), cold p-deep (79,162 tok) each, metric = response
+`timings.prompt_ms` / `prompt_per_second`; test-entry env swapped per config via yaml with watcher
+settle; yaml restored and main reloaded + verified after. GEMM shapes are depth-invariant (chunks
+are PF_MAX_TOK = 2048 regardless of prompt length), so p-deep represents the 250K landscape too.
+
+| config | prompt_ms | prompt_tps | Δ vs default | text |
+|--------|-----------|------------|--------------|------|
+| default (wm0/xrows0/ahead0, EXP_AHEAD=1) | 29,654 | 2,669.5 | — | control (591 chars) |
+| wm2 | 29,756 | 2,660.4 | −0.34 % | IDENTICAL |
+| wm4 | 29,754 | 2,660.6 | −0.34 % | IDENTICAL |
+| wm8 | 29,837 | 2,653.2 | −0.62 % | IDENTICAL |
+| ahead4 | 29,766 | 2,659.5 | −0.38 % | IDENTICAL |
+| ahead8 | 29,807 | 2,655.8 | −0.52 % | IDENTICAL |
+| xrows1 | 29,749 | 2,661.0 | −0.32 % | IDENTICAL |
+| expw1 (`PF_EXP_WAHEAD=1`) | 29,751 | 2,660.8 | −0.33 % | IDENTICAL |
+
+**Findings.** Every single-axis variant is slightly *slower* than the default (−0.3…−0.6 %,
+consistent sign across all seven), and text is IDENTICAL everywhere (the "same bits" doc holds —
+this sweep needed no quality gate). Decode flat as expected (forms are prefill-only). The default
+form is already the local optimum for serving shapes; `PF_EXP_AHEAD=1`'s +8 % (build.rs comment)
+remains the only form knob that ever moved the needle, and it is already the default.
+
+**Verdict: item 6 closed — a load-time autotuner has a ceiling of ≈ 0 (it would just re-pick the
+default).** Caveats: single-axis variants only (combinations are unlikely to invert a consistently
+negative landscape); p-deep only (shapes are depth-invariant). **The XT35 grab-bag is now fully
+closed** — every item measured, rejected, or gutted by measurement. Artifacts: `~/xt-probes/
+xt48-*.out`; yaml backup `.bak-xt48sweep` restored (0 sweep keys remain in the yaml).
+
+### XT49 — repo compliance pass + XT42 default-ON adoption (2026-12-11, **done**)
+
+User decisions: XT42 fine gating becomes the serving **default** (`MOE_SEM_FINE=0` opts out); push
+the backlog; run the compliance housekeeping. All three done in one window.
+
+* **XT42 adoption**: gate inverted in `run.rs` (fine unless `MOE_SEM_FINE=0`), rebuilt, main reloaded
+  on binary `4187a253…` (`~/xt-probes/bin-finedefault`; `/proc/<pid>/exe` identity confirmed). Cold
+  p-deep on the **main** entry: **TEXT IDENTICAL** to the A/B base arm (590 chars / 128 tok /
+  finish=length), health OK. No yaml change needed — absence of the env var means default-on.
+* **fmt**: rustfmt pass over the committed files carrying diffs (run.rs, step.rs, moe_cache.rs,
+  weights.rs, decode/build.rs, prefill/build.rs, prefill/moe.rs, engine_worker.rs, dma.rs, exec.rs,
+  expert_skew.rs, dma_probe.rs). `crates/gpu/src/lib.rs:35` deliberately untouched — parallel-session
+  WIP; `cargo fmt --all --check` fails on that line only until they land.
+* **clippy**: `--workspace --all-targets -D warnings` now **clean**. 9 fixes across 5 files:
+  `ptr_arg` (dma_probe `median_ms(&mut [f64])`), `needless_borrow` (run.rs preload fixit — the first
+  patch dropped the `?`; clippy caught it, restored), `type_complexity` (the item recorded above at
+  `step.rs:226` — new module-level `SplitOut` alias), 4x `unnecessary_cast` (moe_cache:
+  `N_EXPERT` is already `u64`, expert id already `u16`), 2x `match_result_ok` (expert_skew env
+  lookups match on `Ok` directly).
+* **lint-lines**: baseline rewritten — 15 entries freezing the pre-existing over-length files at
+  current sizes (run.rs 654 post-fmt, moe_cache 1109, window 643, step 578, ...). Check passes.
+* **tests** (`cargo test --workspace --release --no-fail-fast`): **111 passed, 3 failed** — all three
+  pre-existing environment items, none touching XT code paths or current WIP:
+  - `reference/tests/parity.rs` `reference_matches_llama_cpp_cpu` — the documented **mode A** open
+    item (topk-miss 167/177/836 on chat/code/long; B/C argmax match). Unchanged from the XT25 record.
+  - `quant/tests/vs_ggml.rs` — panic `type IQ4_NL not covered`: the bit-exact reference comparison
+    covers BF16/F16/F32/IQ4_XS/Q4_K/Q5_K/Q6_K/Q8_0 (all bit-exact), but the live UD-IQ4_XS model
+    carries IQ4_NL tensors (PLE / n-gram tables) the upstream test never covered. Coverage gap, not
+    a dequant regression.
+  - `gguf/tests/real_model.rs` `tensors_match_dump` — expected `per_layer_token_embd.weight` is
+    IQ4_NL per `research/gguf-header-*.txt`, live model reports BF16: dump-vs-model-revision drift.
+    The test skips by design when the model is absent; on this box it runs and fails.
+  Fixing any of these means editing upstream tests or research fixtures — left alone, reported.
+* **Commits**: `session:` (XT42 default-ON + compliance code pass) and `docs:` (this record); pushed
+  to the fork together with the earlier backlog.
