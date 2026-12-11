@@ -1,0 +1,19 @@
+{
+  "commit": "2314e93",
+  "timestamp": "20261211-161818",
+  "url": "http://127.0.0.1:5805",
+  "results": [
+    {
+      "workload": "short",
+      "prompt_tokens": 1923,
+      "predicted_tokens": 200,
+      "prefill_tok_s": 2940.6,
+      "decode_tok_s": 193.82,
+      "ttft_s": 0.7,
+      "median_round_ms": 10.38,
+      "trunk_wait_us": 9781.3,
+      "ple_us": 75.2,
+      "wall_s": 5.4
+    }
+  ]
+}
