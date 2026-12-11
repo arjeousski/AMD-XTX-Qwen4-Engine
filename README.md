@@ -38,6 +38,16 @@ Speed with a full context at the serving config (`--ctx 262144 --kv q8 --spec 2 
 
 Slot counts are the pool + scratch-extension total at load (±2 jitter); the earlier 131072-context row is dropped pending a re-measure under the levels harness. Medians of n=2 cold sessions; per-session ranges are in the results file (harness drift ≤0.3 % on long prefill; identical binaries have still re-measured up to ~8 % decode / ~5 % prefill apart across ad-hoc single sessions — prefer the interleaved harness for comparisons). Which allocations are live during prefill vs decode — the prefill scratch doubles as decode slot extension — is detailed in `7900xt.md`.
 
+Cross-check under the older single-session harness — `bench/bench_7900xt.py` (`cache_prompt=false`, medians of 3 passes) against the live serving instance at post-merge tip `045bdbe` (binary `0376f0ce`, serving defaults incl. `CKPT_EVERY=4096`; raw result files deleted, summary in `7900xt_todo.md`):
+
+| Workload | Prefill | Decode | Time to first token |
+| --- | --- | --- | --- |
+| short (1,923 tokens) | 3,180.9 tok/s | 174.5 tok/s | 0.6 s |
+| long128k (127,998 tokens) | 2,647.2 tok/s | 192.6 tok/s | 48.4 s |
+| long250k (249,978 tokens) | 2,246.3 tok/s | 199.4 tok/s | 111.3 s |
+
+Decode reads lower than the table above — single-session draws, and short runs temp 0.6 here vs 1.0 in the levels harness; long250k lands within 2.5 %, so the two agree where their protocols overlap.
+
 ## Credits and licence
 
 Upstream engine: [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine). The 7900 XT adaptations also draw on [Theblackcat98/rdna3-qwen4-opt](https://github.com/Theblackcat98/rdna3-qwen4-opt) (dynamic per-layer MoE VRAM budgeting and GPU MoE LRU/LFU caching) and `Avalon` (`moe-ring-ahead.h` and `gdn-wmma.cu`).
