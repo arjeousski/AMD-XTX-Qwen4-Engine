@@ -41,6 +41,7 @@ High-level log of every XT probe; detail and method notes live in the entries be
   net **−4 slots** at serving (672 vs 676): the original "+13 stranded" was incomplete actuals.
   Verified on a quiet box: p-deep text IDENTICAL, misses 168≈167, ring 2; two sessions sharing the
   test entry caused the 503 storms (harness lesson in the detail section).
+- **XT38** upstream merge `fdb3d1f` + `92cf572` (2026-12-11): cold K/V staging per chunk, one-pass top-k to 131K, checkpoints+draft index kept for rewritten turns, session timings (`timings` response field), agent-session replayer, GPU fault guard (`Buffer::check`/`check_addr` on every recorded copy), DFlash2 research (not used). 7 textual conflicts resolved keeping both sides; one **semantic gap** — upstream's new `pf_attn` 8th arg (`ia = il/4`) missing at our XT30 `run_prefill_ring` call site, caught by the build. Merged as `06fece2`, build green. Smoke: p-deep (79K cold) text IDENTICAL, per-layer stats exactly the RK2 baseline (misses 167, DMA 37.85 ms), no fault-guard assertions; pool grew 569→580 slots (**683 total**, ring 2); prefill 2,769 tok/s (~28.6 s) vs ~33–34 s baseline → wall +~15 % at 79K (their claim: +28–30 % at cold 250K — not re-verified here). See XT38.
 
 ## Open
 
@@ -1111,3 +1112,61 @@ Files: `crates/engine/src/decode/{step.rs,mixer.rs (run_split callers),tier.rs,w
   outside slot-starved mixed traffic. Fold in only if `attach()` is touched for other reasons.
 - **Files**: `crates/engine/src/moe_cache.rs` (`attach`/`slot_dst`),
   `crates/engine/src/decode/prefill/run.rs` (`attach_scratch_pool`, handoff copy site).
+
+### XT38 — upstream merge fdb3d1f + 92cf572 (2026-12-11, **done — merged `06fece2`, build + smoke green**)
+
+Upstream sync after the 0817716 merge. Two commits: `fdb3d1f` (DFlash2 re-measured and NOT used;
+CPU drafter reference + measurement tools — additive, no engine risk) and `92cf572` (the big one:
+prefill stages cold K/V once per chunk — their claim +28–30 % on a cold 250K prompt; one-pass top-k
+to 131K; checkpoints and the draft index kept for rewritten turns; session timings; agent-session
+replayer; GPU fault guard).
+
+**Review (pre-merge).** Overlap with our modified files: `prefill/run.rs`, `decode/build.rs`,
+`spec/generate.rs`. Key geometry question: their new `stage` region is NOT a bump allocation —
+`pair::Stage::in_family` places it in the family region's unused tail beyond the attention scratch,
+and `fam` sits after `res` in bump order, i.e. **inside our window-B range `[res_end, planes_start)`**.
+Safe by invalidation ordering: extension slots are invalidated at prefill entry (before any staging
+write of the new turn), and the fam region is decode-dead after handoff. Stage materialises only when
+`fam_bytes > attn_used` and `slots >= STAGE_MIN`; `PF_STAGE=0` disables. `sel` grows when
+`staged(ctx)` (true at our tiered-KV serving config) — plan-size shifts are absorbed by the XT34
+pf_head formula + the build-time feasibility gate.
+
+**Conflicts (7).** `gpu/memory.rs` (our XT28 `alias()` + their `check`/`check_addr` — both kept),
+`gpu/record.rs` (their bounds checks go into `copy()`, which delegates to our `copy_raw()`),
+`server/engine_worker.rs` ×2 (our moe_cache stats block + their session-timing/promoted blocks),
+`decode.rs` + `decode/build.rs` (struct fields/initializers — both sides), `prefill/run.rs` ×2
+(our XT29 invalidation + their trace anchor; and the ring dispatch wrapped in their `rec_s`/`clock`
+timing as a tuple — clock stays before submit on the non-ring path, the ring path folds its internal
+submit/wait into rec_s), `spec/generate.rs` (our footprint dump + their `sess.pin`/`keep_index`).
+
+**Semantic merge gap (build caught it).** Upstream changed `pf_attn` to 8 args (`ia: usize` =
+attention-layer index, passed `il / 4`); our XT30-added `run_prefill_ring` has its own copy of the
+layer loop calling the 7-arg version. Git merged their change into the original call site but could
+not know about ours. Fixed (`pos0, il / 4`) and amended into the merge commit → **`06fece2`**.
+
+**Verification (test entry, SP+RK env re-added).** Sanity `OK.`; p-deep (79,162 prompt tokens, cold):
+text **IDENTICAL** to the RK2 baseline (len 590); stats line exactly matches the baseline — misses
+167 / hits 3024 (94.8 %), DMA 271.4 MiB in 37.85 ms, L15:89 %(735/829) L19:91 %(731/804)
+L20/L24:100 % — zero perturbation of the cache behaviour by their staging path. No fault-guard
+assertions ("out of bounds" absent), no panics, no DEVICE_LOST. Registration: `+103 extension slots
+(A 74 / B 29); 683 slots total, ring 2` — the pool grew 569→**580** (+11 slots of headroom; upstream
+buffer-accounting change, mechanism not chased). Ring-keep registration identical (512 resident,
+layers [20, 24], freq seed 8).
+
+**Perf observation.** The new `timings` response field (their session-timing work) gives a full
+breakdown: p-deep prefill **2,769 tok/s** (prompt_ms 28,583) vs the ~33–34 s baseline → total wall
+29.3 s vs ~35 s (**+~15 %** at 79K cold; scales with depth — their +28–30 % claim is for cold 250K,
+not re-verified here; `p-250k.json` probe ready). Round median 11.13 ms (baseline avg 11.50, flat).
+The field also exposes `round_ms` percentiles, a `host_us` breakdown, `slot_promotions` (trunk
+16,368 / mtp 1,791 on p-deep) and ckpt/flip/tier ms — direct material for the XT35 async items.
+
+**Status + re-baseline (2026-12-11).** Main serving switched to the merged build and verified
+(registration `683 slots total, ring 2`, warm `OK.`; its own load jitters ±2 slots). README Table B
+refreshed at `06fece2` under the SP+RK serving defaults (single-run; results
+`bench/results/7900xt-06fece2-*postmerge92cf572-*`): prefill +4–12 % everywhere — short 3,212.6,
+long128k 2,604.3 @ctx262144 / 2,601.6 @ctx131072, long250k 2,230.6 tok/s; TTFT −4–11 % (long250k
+125.5→112.1 s). Decode mixed: short +2.7 %, long250k −1.3 % (≈ noise), long128k@ctx262144 −6.5 % —
+above the ±2–5 % single-run band; candidate causes are upstream's one-pass top-k / staging on the
+deep decode path or the SP geometry; re-run if it matters. Registration at bench: 681 slots
+@ctx262144, 739 @ctx131072 (the smaller KV reservation frees pool VRAM), ring 2 both. Merge commit
+and this record are not pushed/committed yet.
