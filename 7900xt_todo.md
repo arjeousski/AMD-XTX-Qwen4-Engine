@@ -1093,3 +1093,21 @@ Files: `crates/engine/src/decode/{step.rs,mixer.rs (run_split callers),tier.rs,w
   prefill alias on/off, dump GDN states + KV ring/pooled + ple_win + GDN stores after the last
   chunk, diff byte-for-byte. Whichever buffer differs is the corrupted state. Secondary:
   threshold sweep 128/256/384/512; `cache_prompt=false` to exclude the checkpoint copy.
+
+### XT37 — activate the residual window as extension C after handoff (2026-12-11, **candidate, low priority**)
+
+- **Idea**: the prefill scratch's residual region (64 MiB at PF2048 ≈ 39 slots) is the only
+  decode-dead bytes XT29 v2 doesn't use: live only until `pf_last`'s hidden row is consumed
+  (first draft via `HSrc::Chunk`, or the checkpoint copy that flips `h_src` to `Plain`). Add it
+  as extension window C `[res_off, res_off+res_sz)` in `MoeCache::attach` (slot_dst gains a
+  fourth case; `invalidate_extra` already iterates the whole extension range, so prefill-entry
+  and `reset()` invalidation cover C for free): 677 → ~716 slots in both modes.
+- **Safety routes**: (a) fill-order reliance — C gets the highest slot indices, reached only
+  after pool+A+B fill (~677 misses), long after handoff; free but implicit/fragile (any future
+  early-assignment path breaks it silently). (b) explicit handoff copy — at attach/preload,
+  copy the `pf_last` row (32 KiB) res→decode scratch exactly as `checkpoint()` does, flip
+  `h_src` to `Plain`, then enable C. Robust; preferred if ever implemented.
+- **Value**: marginal — measured working sets already fit 677 slots; +39 slots buys little
+  outside slot-starved mixed traffic. Fold in only if `attach()` is touched for other reasons.
+- **Files**: `crates/engine/src/moe_cache.rs` (`attach`/`slot_dst`),
+  `crates/engine/src/decode/prefill/run.rs` (`attach_scratch_pool`, handoff copy site).
