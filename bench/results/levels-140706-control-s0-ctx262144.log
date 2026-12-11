@@ -1,0 +1,78 @@
+amd-engine-server: listening on http://127.0.0.1:5807
+weights: VRAM budget 17.41 GiB (free 19.96 GiB - reserve 2.55 GiB): device 17.15 GiB, host 1.62 GiB (12 MoE tensors)
+moe_cache: 4 spilled layers ([15, 19, 20, 24]), 579 slots (940.9 MiB in VRAM, aged LFU)
+MOE_SCRATCH_POOL: +142 extension slots (A 74 slots/120.2 MiB @ 0xffff8006fd200000; B 29 slots/47.1 MiB @ 0xffff800708b40000); 721 slots total, ring 2
+MOE_EXT_C: +39 slots (63.4 MiB @ 0xffff800704b00000) — residual region as window C (fill-order gated: reached only after pool+A+B; invalidated at prefill entry)
+engine: vision tower loaded in 0.30 s (1 MiB of parameters and 0 of 850 MiB of weights on the card (70 MiB of device heap were free, reserve 256), the rest streamed from host memory, scratch 417 of the prefill scratch's 419 MiB)
+engine: model loaded in 4.78 s
+engine: ctx 262144 | kv q8 (hot 65536, slots 4096) | prefill ring 2 | gdn delta
+engine: memory (MiB)            device       BAR      host
+engine:   weights                17557.9     333.4    1664.0
+engine:   step buffer                          0.1          
+engine:   decode scratch             2.7                    
+engine:   GDN states                62.8                    
+engine:   K/V caches               840.0                    
+engine:   MTP K/V cache             84.0                    
+engine:   K/V history (host)                          2992.0
+engine:   K/V slots                  2.9                    
+engine:   window scratch            16.7                    
+engine:   draft shortlist           78.8       0.2          
+engine:   MoE cache pool           940.9                    
+engine:   MoE cache ptrs                       0.0          
+engine:   MoE cache ids                                  0.0
+engine:   prefill scratch          419.4                    
+engine:   prefill step + PLE                  16.0          
+engine:   = listed               20006.1     349.8    4656.0
+engine:   process holds          20007.6     353.8    5621.5
+engine:     high-water           20007.6     353.8    5634.5
+engine:   heap size              20464.0   20464.0   32031.8
+engine:   budget                 20434.1   20434.1   32012.6
+engine:   usage (driver)         20363.2   20363.2    5621.6
+engine:   free                      70.9      70.9   26391.0
+engine:   checkpoints held 0; park copies 12.7 KB per position + its checkpoints
+engine:   prefill scratch, chunks of 2048 tokens: 419.4 MiB
+engine:     decoded weights | mixer input tiles        73.0
+engine:     mixer down partials | mixed                48.0
+engine:     residual                                   64.0
+engine:     small                                       3.1
+engine:     family region                             229.3
+engine:     exact-mode inputs                           2.1
+engine:     family region = largest of: GDN 164.5, attention 169.4, MoE 229.3, PLE 144.3, MTP 122.5
+engine: n-gram table not locked (Cannot allocate memory (os error 12)); raise LimitMEMLOCK for this service
+MOE_RING_KEEP: 512 resident slots registered (layers [20, 24], ring 2, freq seed 8)
+moe_cache: hits 151 misses 51 (74.8% hit) | dma 82.9 MiB in 13.89 ms (8 miss runs / 16 calls) | lookup 0.01 ms | slots 721/721 (shallow) | L15:49%(26/53) L19:54%(28/52) L20:100%(51/51) L24:100%(46/46)
+dma ledger: kv 11.7 MiB/22 prefill 0.0 MiB/0 moe 1746.9 MiB/3225 other 63.1 MiB/48
+engine: prompt 1924 decoded / 0 cached (0.0% hit, 3177.7 tok/s) | gen 8 (97.7 tok/s)
+moe_cache: hits 11943 misses 307 (97.5% hit) | dma 498.9 MiB in 82.72 ms (155 miss runs / 828 calls) | lookup 0.28 ms | slots 721/721 (shallow) | L15:95%(3101/3267) L19:95%(2853/2994) L20:100%(3065/3065) L24:100%(2924/2924)
+dma ledger: kv 479.2 MiB/462 prefill 0.0 MiB/0 moe 37106.9 MiB/68505 other 1452.4 MiB/806
+engine: prompt 42282 decoded / 0 cached (0.0% hit, 2781.3 tok/s) | gen 512 (221.0 tok/s)
+moe_cache: hits 12147 misses 103 (99.2% hit) | dma 167.4 MiB in 34.52 ms (83 miss runs / 828 calls) | lookup 0.28 ms | slots 721/721 (shallow) | L15:98%(3215/3267) L19:98%(2943/2994) L20:100%(3065/3065) L24:100%(2924/2924)
+dma ledger: kv 0.0 MiB/0 prefill 0.0 MiB/0 moe 167.4 MiB/309 other 126.3 MiB/28
+engine: prompt 1 decoded / 42281 cached (100.0% hit, 104.6 tok/s) | gen 512 (221.5 tok/s)
+moe_cache: hits 12149 misses 101 (99.2% hit) | dma 164.1 MiB in 34.50 ms (83 miss runs / 828 calls) | lookup 0.28 ms | slots 721/721 (shallow) | L15:99%(3218/3267) L19:98%(2942/2994) L20:100%(3065/3065) L24:100%(2924/2924)
+dma ledger: kv 0.0 MiB/0 prefill 0.0 MiB/0 moe 164.1 MiB/303 other 126.3 MiB/28
+engine: prompt 1 decoded / 42281 cached (100.0% hit, 103.6 tok/s) | gen 512 (221.7 tok/s)
+moe_cache: hits 11950 misses 367 (97.0% hit) | dma 596.4 MiB in 107.92 ms (180 miss runs / 868 calls) | lookup 0.34 ms | slots 721/721 (shallow) | L15:94%(3130/3325) L19:94%(2758/2930) L20:100%(3055/3055) L24:100%(3007/3007)
+dma ledger: kv 757.2 MiB/748 prefill 0.0 MiB/0 moe 53844.4 MiB/99405 other 2238.9 MiB/1217
+engine: prompt 65278 decoded / 13 cached (0.0% hit, 2805.1 tok/s) | gen 512 (202.7 tok/s)
+moe_cache: hits 12177 misses 140 (98.9% hit) | dma 227.5 MiB in 44.12 ms (105 miss runs / 868 calls) | lookup 0.32 ms | slots 721/721 (shallow) | L15:98%(3259/3325) L19:97%(2856/2930) L20:100%(3055/3055) L24:100%(3007/3007)
+dma ledger: kv 11.7 MiB/22 prefill 0.0 MiB/0 moe 227.5 MiB/420 other 126.3 MiB/28
+engine: prompt 1 decoded / 65290 cached (100.0% hit, 104.2 tok/s) | gen 512 (210.0 tok/s)
+moe_cache: hits 12243 misses 74 (99.4% hit) | dma 120.2 MiB in 26.94 ms (63 miss runs / 868 calls) | lookup 0.26 ms | slots 721/721 (shallow) | L15:99%(3292/3325) L19:99%(2889/2930) L20:100%(3055/3055) L24:100%(3007/3007)
+dma ledger: kv 11.7 MiB/22 prefill 0.0 MiB/0 moe 120.2 MiB/222 other 126.3 MiB/28
+engine: prompt 1 decoded / 65290 cached (100.0% hit, 103.6 tok/s) | gen 512 (208.5 tok/s)
+moe_cache: hits 11471 misses 322 (97.3% hit) | dma 523.2 MiB in 87.72 ms (152 miss runs / 792 calls) | lookup 0.29 ms | slots 721/721 (shallow) | L15:94%(2951/3138) L19:95%(2770/2904) L20:100%(2972/2973) L24:100%(2778/2778)
+dma ledger: kv 1464.1 MiB/990 prefill 0.0 MiB/0 moe 72075.2 MiB/133062 other 2976.4 MiB/1632
+engine: prompt 87025 decoded / 40973 cached (32.0% hit, 2448.3 tok/s) | gen 512 (216.4 tok/s)
+moe_cache: hits 11710 misses 83 (99.3% hit) | dma 134.9 MiB in 28.95 ms (66 miss runs / 792 calls) | lookup 0.24 ms | slots 721/721 (shallow) | L15:99%(3092/3138) L19:99%(2867/2904) L20:100%(2973/2973) L24:100%(2778/2778)
+dma ledger: kv 11.7 MiB/22 prefill 0.0 MiB/0 moe 134.9 MiB/249 other 126.3 MiB/28
+engine: prompt 1 decoded / 127997 cached (100.0% hit, 100.7 tok/s) | gen 512 (218.5 tok/s)
+moe_cache: hits 11737 misses 56 (99.5% hit) | dma 91.0 MiB in 15.97 ms (45 miss runs / 792 calls) | lookup 0.22 ms | slots 721/721 (shallow) | L15:99%(3108/3138) L19:99%(2878/2904) L20:100%(2973/2973) L24:100%(2778/2778)
+dma ledger: kv 11.7 MiB/22 prefill 0.0 MiB/0 moe 91.0 MiB/168 other 126.3 MiB/28
+engine: prompt 1 decoded / 127997 cached (100.0% hit, 98.7 tok/s) | gen 512 (228.2 tok/s)
+moe_cache: hits 11065 misses 283 (97.5% hit) | dma 459.9 MiB in 79.08 ms (131 miss runs / 820 calls) | lookup 0.25 ms | slots 721/721 (shallow) | L15:95%(2993/3149) L19:95%(2526/2651) L20:100%(2821/2823) L24:100%(2725/2725)
+dma ledger: kv 1408.3 MiB/1342 prefill 0.0 MiB/0 moe 101963.9 MiB/188241 other 4127.7 MiB/2265
+engine: prompt 122989 decoded / 126989 cached (50.8% hit, 1905.7 tok/s) | gen 512 (201.7 tok/s)
+moe_cache: hits 11303 misses 45 (99.6% hit) | dma 73.1 MiB in 16.72 ms (39 miss runs / 820 calls) | lookup 0.22 ms | slots 721/721 (shallow) | L15:99%(3120/3149) L19:99%(2635/2651) L20:100%(2823/2823) L24:100%(2725/2725)
+dma ledger: kv 0.0 MiB/0 prefill 0.0 MiB/0 moe 73.1 MiB/135 other 126.3 MiB/28
+engine: prompt 1 decoded / 249977 cached (100.0% hit, 97.9 tok/s) | gen 512 (203.6 tok/s)

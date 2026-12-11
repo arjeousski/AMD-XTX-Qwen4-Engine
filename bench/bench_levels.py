@@ -133,6 +133,10 @@ VARIANTS = {
     "nostage": {"env": {"PF_STAGE": "0"}},
     "extc": {"env": {"MOE_EXT_C": "1"}},  # XT37: adopted default-ON; variant now equals control
     "kvhalf": {"env": {"KV_HOT": "32768", "MOE_TARGET_MIB": "1400"}},  # XT51: ring 64K->32K, pool ~680->~905
+    "ckpt4096": {"env": {"CKPT_EVERY": "4096"}},  # XT52 route A: prompt-checkpoint interval 1024->4096
+    "ckptasync": {"env": {"CKPT_ASYNC": "1"}},  # XT52 route B: staged async checkpoint drain
+    "combo": {"env": {"CKPT_EVERY": "4096", "CKPT_ASYNC": "1"}},  # XT52: A+B together
+    "ckpt2048": {"env": {"CKPT_EVERY": "2048"}},  # XT52: expected no-op (chunk-boundary gating)
     "spec0": {"args": ["--spec", "0"]},
 }
 PROFILES = {
