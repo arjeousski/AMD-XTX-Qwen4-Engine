@@ -87,6 +87,12 @@ High-level log of every XT probe; detail and method notes live in the entries be
   parked-experiment code). Tests re-run: **111 passed / 3 pre-existing** reference-parity failures
   (unchanged vs XT49). New binary `60ff35a1` serving; canary TEXT IDENTICAL + fenced teardown clean.
   See the Code Review section.
+- **Upstream merge** (2026-12-11, `28f0712`): TTFT work (header-mark checkpoints, 24-cell appends,
+  opt-in `--preload`) + server API sync (Anthropic `/v1/messages`, JSON mode, reasoning budget).
+  One conflict (`engine_worker.rs` restructure into submodules) resolved keep-both; the XT52
+  `CKPT_EVERY` override re-homed into upstream’s `session_for`. Tests **144/3** (same pre-existing
+  trio, +33 new upstream tests green); serving canary TEXT IDENTICAL on `0376f0ce`. See the merge
+  section.
 - **XT48** GEMM form landscape sweep (2026-12-11, closes XT35 item 6): **measured — flat, no
   autotuning**. Zero-build env sweep of the F15 form space on cold p-deep (one config per load):
   all seven single-axis variants (wm2/4/8, ahead4/8, xrows1, expw1) are −0.3…−0.6 % vs default and
@@ -2102,6 +2108,34 @@ passed / 3 failed — the same pre-existing reference-parity failures as XT49**
 canary on `60ff35a1`: p-deep TEXT IDENTICAL (79 chars, same head), ckpt_n 21 / ckpt_ms 376 ≈ the
 adoption numbers; a second unload exercised the new F2 fence — clean teardown, VRAM freed, reload
 + health OK.
+
+### Upstream merge — 2026-12-11 (`28f0712`: TTFT work + server API sync)
+
+Merged `origin/master` @ `28f0712` (merge base `92cf572`, the XT38 point): 46 files,
++4,064/−404 — FoxesRCool1’s server API work (Anthropic `/v1/messages` + count_tokens, JSON mode,
+reasoning budget/effort, `--alias`, sampling defaults, `thinking_budget_tokens`, `/slots`) and
+`14d700a`'s TTFT work (checkpoints where a prompt’s system part ends via `header_marks`, small
+appends through a chunk from 24 cells, opt-in `--preload`, needle retrieval suite + tools).
+
+- **One conflict**: `engine_worker.rs` — upstream restructured it into `options.rs` / `request.rs` /
+  `marks.rs` submodules. Resolved keep-both: Options/write_rounds → upstream’s modules
+  (`options.rs` is a superset, adds `preload` + `system_role`; `write_rounds` moved to `rounds.rs`);
+  their preload `waited` block kept alongside our ctx/ring/gdn stats eprintln; **the XT52
+  `CKPT_EVERY` override re-homed into upstream’s `session_for`** (`request.rs`) so the serving
+  flag keeps working; our `moe_cache: hits …` and `dma ledger:…` stats blocks kept after their
+  `think_budget` run closure.
+- Auto-merges verified by survival assertions (review fixes F1/F2/F4, XT37/XT39 markers, XT52
+  fields all present). README auto-merged cleanly into the XT-first structure (their TTFT/needle
+  numbers below the divider). No geometry change: `moe_cache.rs` untouched upstream → pool/slots
+  unchanged, Table B stands.
+- Verified: rustfmt + clippy `-D warnings` clean; lint-lines re-frozen (step.rs 585, generate.rs
+  487, decode.rs 443, engine_worker.rs 474); `cargo test --workspace --no-fail-fast`: **144 passed
+  / 3 failed** — the same pre-existing reference-parity trio; the +33 vs the XT52 count are
+  upstream’s new tests (needle, session_edge, budget, http), all green.
+- Serving smoke on merged binary `0376f0ce`: p-deep TEXT IDENTICAL (79 chars), ckpt_n 20 /
+  ckpt_ms 305 (≈ pre-merge 21/376; header-mark checkpoints are live — `turn_start` is set
+  unconditionally in main.rs), short request + health OK. A full level-matrix re-baseline is
+  deferred (no geometry change; numbers within noise).
 - **Measured prefill/decode (tok/s medians, `levels-ten-20261211-131840`)**:
   - Cold (n=6 short, n=2 depth) — identical across arms within noise (B’s extra misses hide
     under ring overlap):
