@@ -22,7 +22,7 @@ What was added, at a glance:
 - **Fine-grained ring-copy gating** (`MOE_SEM_FINE`, default ON; `=0` opts out) — per-chunk semaphores replace the single coarse gate around the ring copies: measured −5.5 % / −4.1 % prefill on 79K / 250K-token payloads, identical output text.
 - **Checkpoint interval knob** (`CKPT_EVERY`; serving sets 4096, code default 1024) — fewer 63 MiB checkpoint copies serialized on the compute queue: −40 % checkpoint time and −0.3–0.6 s session-path TTFT on deep workloads.
 - **Per-subsystem DMA ledger** (`DMA_LEDGER=0` opts out) — host↔device byte accounting (kv / prefill / moe / other) reported with every request.
-- **Ring-ahead prefill streaming** — overlaps host-to-device weight DMA with compute during prefill.
+- **Prefill ring on the MoE pool** — the 2-slot streaming ring borrows `MoeCache::pool` on this card instead of allocating dedicated ring buffers, so spill-layer DMA overlaps compute without extra VRAM.
 - **Host PLE prefetch** and an opt-in chunked WMMA GDN path.
 - **Hybrid n-gram model layout** — the served UD-IQ4_XS file carries its 11.5 GB per-layer token-embedding (PLE) table in BF16 instead of IQ4_NL; the tensor census accepts both stock and hybrid layouts, so this branch loads a file stock builds refuse.
 

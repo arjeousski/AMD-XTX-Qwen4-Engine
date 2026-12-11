@@ -2204,3 +2204,20 @@ appends through a chunk from 24 cells, opt-in `--preload`, needle retrieval suit
   hold-until-fence workaround can be simplified to a plain drop.
 - **Files**: `crates/gpu/src/record.rs` (Drop + submitted flag),
   `crates/gpu/src/exec.rs` (`submit_async` marking), callers above.
+
+### Result-file cleanup (2026-12-11, per user instruction)
+
+Deleted untracked raw bench artifacts from `bench/results/`, keeping only summaries here:
+
+- **rebA 3-pass re-baseline** (`7900xt-045bdbe-*-rebA*`, deleted): 3 passes of
+  `bench/bench_7900xt.py` against the live serving instance after the `28f0712` merge (tip
+  `045bdbe`, binary `0376f0ce`, serving defaults incl. `CKPT_EVERY=4096`). Medians — short:
+  prefill 3,180.9 / decode 174.5 tok/s, TTFT 0.6 s (194 generated tokens, early EOS); long128k:
+  2,647.2 / 192.6, TTFT 48.4 s; long250k: 2,246.3 / 199.4, TTFT 111.3 s. Decode sits below the
+  README Table B levels-harness medians (208.9/220.8/204.5) — different harness and protocol
+  (temp 0.6 short, single cold sessions vs interleaved levels sessions); long250k lands within
+  2.5 % of the table → no sign of a merge decode regression. Live pool geometry at that tip:
+  base 579 + A/B 142 = 721 slots (ring 2), +39 gated window C.
+- **XT52 scanary/repro logs** (`levels-*scanary*`, `levels-*srepro*`, deleted): raw stderr
+  captures from the XT52 device-lost root-cause and canary runs; their verdicts are already
+  recorded in the XT52 sections above (the `Commands`-drop lifetime rule, Route A adoption).
