@@ -5,7 +5,7 @@
 //! cached in a contiguous `Heap::Device` pool and addressed via the pointer tables with zero
 //! command-buffer re-recording.
 
-use crate::decode::Layer;
+use crate::decode::{Layer, N_LAYER};
 use crate::moe::{MoeW, N_EXPERT};
 use crate::weights::DeviceWeights;
 use gpu::{Buffer, Gpu, Heap, Recorder, Result, ReusableCmd, vk};
@@ -101,6 +101,43 @@ pub(crate) fn scratch_pool() -> bool {
     std::env::var("MOE_SCRATCH_POOL").ok().as_deref() == Some("1")
 }
 
+/// XT30 experiment (`MOE_RING_KEEP=1`): prefill ring copies land in decode slot layout and the
+/// last `n_ring` spilled layers stay registered as resident cache slots after prefill instead of
+/// being discarded by `reset_after_prefill`. Requires `MOE_SCRATCH_POOL=1` (feasible geometry: no
+/// KV planes in the pool tail to collide with the registered slots). Inert by default.
+pub(crate) fn ring_keep() -> bool {
+    // XT28's arena gate rewrites layer_bytes/n_ring semantics and aliases the scratch out of the
+    // pool; it is parked/dead, so the two gates must never combine.
+    scratch_pool() && !unify_arena() && std::env::var("MOE_RING_KEEP").ok().as_deref() == Some("1")
+}
+
+/// XT30: LRU freq seed for ring-kept slots (decay_freqs halves it every 4096 ensures).
+const RING_KEEP_FREQ: u16 = 8;
+
+/// XT31 experiment (`MOE_PRELOAD=1`): harvest prefill routing ids per spilled layer into an
+/// accumulator and bulk-preload the top-K profiled experts at decode start. Independent of SP/RK:
+/// under ring-keep only the non-resident spilled layers are targeted, and experts that already
+/// hold a slot are skipped. Inert by default.
+pub(crate) fn preload_on() -> bool {
+    std::env::var("MOE_PRELOAD").ok().as_deref() == Some("1")
+}
+
+/// XT31: top-K experts per layer to preload (`MOE_PRELOAD_TOPK`, default 64).
+fn preload_topk() -> usize {
+    std::env::var("MOE_PRELOAD_TOPK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64)
+}
+
+/// XT31: per-spilled-layer stride of the ids accumulator in bytes — `pf_max()` × N_USED(8) × 4 B.
+/// Calls `pf_max()` directly (same env, default, and bounds asserts) so the stride can never
+/// diverge from the chunk size the harvest copies were sized with.
+fn ids_acc_stride() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::decode::pf_max() as u64 * 8 * 4)
+}
+
 pub struct MoeCache {
     pool: Buffer,
     pub ids_bar: Buffer,
@@ -131,6 +168,17 @@ pub struct MoeCache {
     ext_b_off: u64,
     ext_b_base: u64,
     ext_b_n: usize,
+    /// XT30: one-shot guard for the ring-keep registration log line.
+    ring_keep_logged: bool,
+    /// XT31 (`MOE_PRELOAD=1`): accumulator of harvested prefill routing ids — one `pf_max()*8`
+    /// u32 row per spilled layer; `None` when the gate is off. Read by the prefill harvest hook.
+    pub(crate) ids_acc: Option<Buffer>,
+    pub(crate) ids_acc_stride: u64,
+    /// XT31: per-spilled-layer expert-frequency profile folded from the harvested ids. Persists
+    /// across requests by design (session prior; see `preload`).
+    profile: Vec<[u32; N_EXP]>,
+    /// XT31: one-shot guard for the preload log line.
+    preload_logged: bool,
     slot_of: Vec<[u16; N_EXP]>,
     freq: Vec<[u16; N_EXP]>,
     pub stats: MoeCacheStats,
@@ -236,6 +284,19 @@ impl MoeCache {
         let pool = gpu.buffer(Heap::Device, pool_bytes)?;
         let ids_bar = gpu.buffer(Heap::Host, 128)?;
         let copy_cmd = gpu.reusable()?;
+        // XT31: ids accumulator for the prefill-routing harvest (gate read once at load). Bar is
+        // preferred (device-local writes); a Host/GTT fallback keeps an exotic heap setup a no-op
+        // instead of failing the load.
+        let ids_acc = if preload_on() && !spilled.is_empty() {
+            let bytes = spilled.len() as u64 * ids_acc_stride();
+            match gpu.buffer(Heap::Bar, bytes) {
+                Ok(b) => Some(b),
+                Err(_) => gpu.buffer(Heap::Host, bytes).ok(),
+            }
+        } else {
+            None
+        };
+        let profile = vec![[0u32; N_EXP]; spilled.len()];
 
         eprintln!(
             "moe_cache: {} spilled layers ({:?}), {} slots ({:.1} MiB in VRAM, aged LFU{})",
@@ -288,6 +349,11 @@ impl MoeCache {
             ext_b_off: 0,
             ext_b_base: 0,
             ext_b_n: 0,
+            ring_keep_logged: false,
+            ids_acc,
+            ids_acc_stride: ids_acc_stride(),
+            profile,
+            preload_logged: false,
             slot_of: vec![[NONE; N_EXP]; layers.len()],
             freq: vec![[0u16; N_EXP]; layers.len()],
             stats: MoeCacheStats::default(),
@@ -545,6 +611,183 @@ impl MoeCache {
         }
         Ok(())
     }
+    /// XT31 (`MOE_PRELOAD=1`): fold one prefill chunk's harvested routing ids into the profile.
+    /// `n_real` = real tokens in the chunk (padding rows are not copied), `n_rows` = accumulator
+    /// rows written this chunk (the PF_LAYERS-filtered spilled count). Called after the chunk's
+    /// compute wait, so the GPU is done writing the accumulator (Bar/Host heaps are coherent).
+    pub(crate) fn harvest_fold(&mut self, n_real: u32, n_rows: usize) {
+        if self.ids_acc.is_none() {
+            return;
+        }
+        let base = unsafe { self.ids_acc.as_mut().unwrap().bytes_mut().as_ptr() as *const u32 };
+        let row_u32 = (self.ids_acc_stride / 4) as usize;
+        for i in 0..n_rows.min(self.profile.len()) {
+            let row =
+                unsafe { std::slice::from_raw_parts(base.add(i * row_u32), n_real as usize * 8) };
+            for &id in row {
+                let e = id as usize;
+                if e < N_EXP {
+                    self.profile[i][e] = self.profile[i][e].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// XT31 (`MOE_PRELOAD=1`): bulk-DMA the top-K profiled experts of each non-resident spilled
+    /// layer into free slots, so decode starts warm instead of paying `ensure()` misses spread over
+    /// the first rounds. One reusable DMA command; experts that already hold a slot (ring-keep
+    /// registrations under `PF_LAYERS`, tail quiet steps) are skipped. Freq is seeded from the
+    /// profile count (saturating), so LRU treats them as proven-hot and ages them via the usual
+    /// 4096-ensure halving. The profile persists across requests by design (session prior).
+    pub(crate) fn preload(&mut self, gpu: &Gpu) -> Result<()> {
+        if !preload_on() || self.ids_acc.is_none() {
+            return Ok(());
+        }
+        let (_, n_ring) = self.prefill_ring_info();
+        let resident = if ring_keep() && self.kv_planes_bytes == 0 {
+            n_ring.min(self.spilled.len())
+        } else {
+            0
+        };
+        let n_targets = self.spilled.len().saturating_sub(resident);
+        if n_targets == 0 {
+            return Ok(());
+        }
+        let k_req = preload_topk();
+        let free = self.n_slots.saturating_sub(self.filled);
+        let k = (free / n_targets).min(k_req);
+        if k == 0 {
+            return Ok(());
+        }
+        // Fully resolved copy jobs: (src buf, src off, dst buf, dst off, size).
+        let mut jobs: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)> = Vec::new();
+        let mut dma_bytes = 0u64;
+        let mut n_assigned = 0usize;
+        let mut targets_done: Vec<usize> = Vec::new();
+        let tick_start = self.tick;
+        for ti in 0..n_targets {
+            let il = self.spilled[ti];
+            let mut order: Vec<(usize, u32)> = self.profile[ti]
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, c)| c > 0)
+                .collect();
+            order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            order.truncate(k);
+            if order.is_empty() {
+                continue;
+            }
+            let (hb, ho, st) = {
+                let cl = self.layers[il].as_ref().unwrap();
+                (cl.host_buf, cl.host_off, cl.stride)
+            };
+            for &(e, cnt) in &order {
+                if self.slot_of[il][e] != NONE {
+                    continue; // already resident (ring-keep or a tail step)
+                }
+                self.tick += 1;
+                let t = self.tick;
+                let slot = if self.filled < self.n_slots {
+                    let s = self.filled as u16;
+                    self.filled += 1;
+                    s
+                } else {
+                    self.pick_victim(tick_start)
+                };
+                let (old_l, old_e) = self.owner[slot as usize];
+                if old_l != NONE {
+                    self.slot_of[old_l as usize][old_e as usize] = NONE;
+                    let old_cl = self.layers[old_l as usize].as_mut().unwrap();
+                    let oe = old_e as u64;
+                    Self::write_expert_ptrs(
+                        old_cl,
+                        old_e as usize,
+                        [
+                            old_cl.host_addr[0] + oe * old_cl.stride[0],
+                            old_cl.host_addr[1] + oe * old_cl.stride[1],
+                            old_cl.host_addr[2] + oe * old_cl.stride[2],
+                        ],
+                    );
+                }
+                self.owner[slot as usize] = (il as u16, e as u16);
+                self.slot_of[il][e] = slot;
+                self.last_used[slot as usize] = t;
+                let (dbuf, doff, dst_base) = self.slot_dst(slot as u64);
+                {
+                    let cl = self.layers[il].as_mut().unwrap();
+                    Self::write_expert_ptrs(
+                        cl,
+                        e,
+                        [dst_base, dst_base + self.up_off, dst_base + self.down_off],
+                    );
+                }
+                self.freq[il][e] = self.freq[il][e].max(cnt.min(u16::MAX as u32) as u16);
+                let offs = [0u64, self.up_off, self.down_off];
+                for m in 0..3 {
+                    jobs.push((hb[m], ho[m] + e as u64 * st[m], dbuf, doff + offs[m], st[m]));
+                }
+                dma_bytes += st[0] + st[1] + st[2];
+                n_assigned += 1;
+            }
+            targets_done.push(il);
+        }
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let t_dma = Instant::now();
+        self.stats.miss_runs += 1;
+        self.stats.dma_bytes += dma_bytes;
+        gpu.run_reusable(&self.copy_cmd, |r| {
+            for &(sb, so, db, doff, sz) in &jobs {
+                r.copy_raw(sb, so, db, doff, sz);
+            }
+            r.barrier();
+        })?;
+        self.stats.dma_s += t_dma.elapsed().as_secs_f64();
+        if !self.preload_logged {
+            self.preload_logged = true;
+            let mut parts = String::new();
+            for &il in &targets_done {
+                let ti = match self.spilled.iter().position(|&x| x == il) {
+                    Some(t) => t,
+                    None => continue,
+                };
+                let prof = &self.profile[ti];
+                let total: u64 = prof.iter().map(|&c| c as u64).sum();
+                let nz = prof.iter().filter(|&&c| c > 0).count();
+                let mut idx: Vec<(u32, usize)> = prof
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(i, c)| (c, i))
+                    .collect();
+                idx.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                let top: Vec<String> = idx
+                    .iter()
+                    .take(64)
+                    .map(|&(c, i)| format!("{}x{}", i, c))
+                    .collect();
+                parts.push_str(&format!(
+                    " | L{} tot={} nz={} top[{}]",
+                    il,
+                    total,
+                    nz,
+                    top.join(",")
+                ));
+            }
+            eprintln!(
+                "MOE_PRELOAD: {} slots across layers {:?} (top-K={}, {:.1} MiB, seeded from the prefill routing profile){}",
+                n_assigned,
+                targets_done,
+                k,
+                dma_bytes as f64 / (1024.0 * 1024.0),
+                parts
+            );
+        }
+        Ok(())
+    }
+
     /// (buffer handle, offset within it, device address) of a slot's first byte. XT29: slots at or
     /// past `ext_n_pool` live in the borrowed scratch extension instead of `pool`.
     fn slot_dst(&self, slot: u64) -> (vk::Buffer, u64, u64) {
@@ -567,8 +810,10 @@ impl MoeCache {
 
     /// XT29 (`MOE_SCRATCH_POOL=1`): extend the slot space over two ranges of a foreign buffer (the
     /// prefill scratch) — A `[off_a, off_a+bytes_a)` (the leading xn/partials window) and B
-    /// `[off_b, off_b+bytes_b)` (the dead fam head between residual and the planes tail). Offsets
-    /// are floored to slot multiples, byte counts by division. The host copies stay authoritative,
+    /// `[off_b, off_b+bytes_b)` (the dead fam head between residual and the planes tail). Window A's
+    /// offset must be slot-aligned (the caller passes 0); window B's start is rounded UP to the next
+    /// slot multiple and its byte count shrinks by the slack (XT33), so neither range can start inside
+    /// a preceding region's tail. The host copies stay authoritative,
     /// so [`Self::invalidate_extra`] can drop every extension slot wholesale before the buffer is
     /// clobbered. No-op when already attached or when the two ranges fit fewer than 32 slots. If
     /// the build-time feasibility check failed (planes stayed in the pool tail), `set_kv_active`
@@ -584,6 +829,16 @@ impl MoeCache {
         if self.ext_buf.is_some() {
             return;
         }
+        // XT33: window B's start rounds UP to the next slot multiple. Flooring placed B slot 0 up to
+        // one slot inside the residual region's capacity tail (latent overlap — masked because prompts
+        // rarely end at a chunk multiple and B slots are only reached after A fills). Rounding up costs
+        // <1 slot; `bytes_b` shrinks by the slack so the top end stays ≤ planes_start. Window A: the
+        // sole caller passes off_a = 0 and `slot_dst`'s A branch ignores off_a, so no rounding applies
+        // there — the assert documents that invariant.
+        debug_assert_eq!(off_a % self.slot_bytes, 0, "window A offset must be slot-aligned");
+        let off_b_up = off_b.next_multiple_of(self.slot_bytes);
+        let bytes_b = bytes_b.saturating_sub(off_b_up - off_b);
+        let off_b = off_b_up;
         let na = (bytes_a / self.slot_bytes) as usize;
         let nb = (bytes_b / self.slot_bytes) as usize;
         if na + nb < 32 {
@@ -595,7 +850,6 @@ impl MoeCache {
         self.ext_buf = Some(buf.buf);
         self.ext_base = buf.addr + (off_a / self.slot_bytes) * self.slot_bytes;
         self.ext_a_n = na;
-        let off_b = (off_b / self.slot_bytes) * self.slot_bytes;
         self.ext_b_off = off_b;
         self.ext_b_base = buf.addr + off_b;
         self.ext_b_n = nb;
@@ -670,9 +924,15 @@ impl MoeCache {
             return (0, 0);
         };
         let cl = self.layers[first].as_ref().unwrap();
-        let layer_bytes = (N_EXPERT * cl.stride[0]).next_multiple_of(256)
-            + (N_EXPERT * cl.stride[1]).next_multiple_of(256)
-            + (N_EXPERT * cl.stride[2]).next_multiple_of(256);
+        // XT30: the slot-layout ring spans exactly 256 pool slots per layer; that is at most one
+        // 256 B pad larger than the matrix-major `layer_bytes` (256*x is always 256-aligned).
+        let layer_bytes = if ring_keep() {
+            N_EXPERT as u64 * self.slot_bytes
+        } else {
+            (N_EXPERT * cl.stride[0]).next_multiple_of(256)
+                + (N_EXPERT * cl.stride[1]).next_multiple_of(256)
+                + (N_EXPERT * cl.stride[2]).next_multiple_of(256)
+        };
         let usable = if self.kv_active {
             self.pool.size.saturating_sub(self.kv_planes_bytes)
         } else {
@@ -694,12 +954,25 @@ impl MoeCache {
     }
 
     pub(crate) fn ring_moe_w(&self, layer_idx: usize, slot: usize, orig: &MoeW) -> MoeW {
+        let mut w = *orig;
+        if ring_keep() {
+            // XT30: slot-layout ring — expert e of ring slot `slot` lives at pool slot
+            // slot*256+e (gate@+0, up@+up_off, down@+down_off), so the decode slot stride
+            // addresses all three matrices.
+            let base = self.pool.addr + (slot as u64) * (N_EXPERT as u64) * self.slot_bytes;
+            w.gate.addr = base;
+            w.gate.stride = self.slot_bytes;
+            w.up.addr = base + self.up_off;
+            w.up.stride = self.slot_bytes;
+            w.down.addr = base + self.down_off;
+            w.down.stride = self.slot_bytes;
+            return w;
+        }
         let (layer_bytes, _) = self.prefill_ring_info();
         let cl = self.layers[layer_idx].as_ref().unwrap();
         let base = self.pool.addr + (slot as u64) * layer_bytes;
         let g_sz = (N_EXPERT * cl.stride[0]).next_multiple_of(256);
         let u_sz = (N_EXPERT * cl.stride[1]).next_multiple_of(256);
-        let mut w = *orig;
         w.gate.addr = base;
         w.gate.stride = cl.stride[0];
         w.up.addr = base + g_sz;
@@ -710,8 +983,28 @@ impl MoeCache {
     }
 
     pub(crate) fn record_ring_copy(&self, r: &mut Recorder<'_>, layer_idx: usize, slot: usize) {
-        let (layer_bytes, _) = self.prefill_ring_info();
         let cl = self.layers[layer_idx].as_ref().unwrap();
+        if ring_keep() {
+            // XT30: copy in decode slot layout — expert e of ring slot `slot` lands at pool slot
+            // slot*256+e. 768 small copies per layer instead of 3 bulk ones; same bytes, same
+            // dma/comp semaphore overlap.
+            let dst0 = (slot as u64) * (N_EXPERT as u64) * self.slot_bytes;
+            let offs = [0u64, self.up_off, self.down_off];
+            for e in 0..N_EXP {
+                for k in 0..3 {
+                    r.copy_raw(
+                        cl.host_buf[k],
+                        cl.host_off[k] + (e as u64) * cl.stride[k],
+                        self.pool.buf,
+                        dst0 + (e as u64) * self.slot_bytes + offs[k],
+                        cl.stride[k],
+                    );
+                }
+            }
+            r.barrier();
+            return;
+        }
+        let (layer_bytes, _) = self.prefill_ring_info();
         let dst_base = (slot as u64) * layer_bytes;
         let g_sz = (N_EXPERT * cl.stride[0]).next_multiple_of(256);
         let u_sz = (N_EXPERT * cl.stride[1]).next_multiple_of(256);
@@ -729,6 +1022,59 @@ impl MoeCache {
     }
 
     pub(crate) fn reset_after_prefill(&mut self) {
+        // XT30 (`MOE_RING_KEEP=1`, requires `MOE_SCRATCH_POOL=1`): the ring copies are already in
+        // decode slot layout, so the last `n_ring` spilled layers can stay registered as resident
+        // cache slots instead of being discarded. Registration needs the pool tail free of KV
+        // planes (feasible SP geometry); the infeasible edge falls back to the wipe.
+        let (_, n_ring) = self.prefill_ring_info();
+        // XT30 review: mirror run_prefill_ring's PF_LAYERS truncation — only layers below the debug
+        // cap were ring-copied, so only those may be registered; an empty kept list means the ring
+        // path fell back to record_prefill and nothing is resident.
+        let n_layers = std::env::var("PF_LAYERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(N_LAYER);
+        let kept: Vec<usize> = self.spilled.iter().copied().filter(|&il| il < n_layers).collect();
+        if ring_keep() && self.kv_planes_bytes == 0 && n_ring >= 1 && !kept.is_empty() {
+            self.filled = 0;
+            self.owner.fill((NONE, NONE));
+            for &il in &self.spilled {
+                self.slot_of[il].fill(NONE);
+                let cl = self.layers[il].as_mut().unwrap();
+                Self::init_ptrs(cl);
+            }
+            let keep_from = kept.len().saturating_sub(n_ring);
+            let n_reg = kept.len() - keep_from;
+            debug_assert!(n_reg * N_EXP <= self.n_slots_max);
+            for (k, &il) in kept[keep_from..].iter().enumerate() {
+                let r = (keep_from + k) % n_ring;
+                let cl = self.layers[il].as_mut().unwrap();
+                for e in 0..N_EXP {
+                    let slot = (r * N_EXP + e) as u16;
+                    self.owner[slot as usize] = (il as u16, e as u16);
+                    self.slot_of[il][e] = slot;
+                    self.last_used[slot as usize] = self.tick;
+                    // Seeded hot so bump-allocator victims (freq 0) lose to them first, but still
+                    // evictable once real decode traffic out-freqs the seed.
+                    self.freq[il][e] = RING_KEEP_FREQ;
+                    let dst = self.pool.addr + (slot as u64) * self.slot_bytes;
+                    Self::write_expert_ptrs(cl, e, [dst, dst + self.up_off, dst + self.down_off]);
+                }
+            }
+            // Registered ring slots are contiguous [0, n_reg*256); the bump allocator resumes past them.
+            self.filled = n_reg * N_EXP;
+            if !self.ring_keep_logged {
+                self.ring_keep_logged = true;
+                eprintln!(
+                    "MOE_RING_KEEP: {} resident slots registered (layers {:?}, ring {}, freq seed {})",
+                    n_reg * N_EXP,
+                    &kept[keep_from..],
+                    n_ring,
+                    RING_KEEP_FREQ
+                );
+            }
+            return;
+        }
         self.filled = 0;
         self.owner.fill((NONE, NONE));
         for &il in &self.spilled {
@@ -742,6 +1088,9 @@ impl MoeCache {
         gpu.destroy_reusable(self.copy_cmd);
         gpu.free(self.pool);
         gpu.free(self.ids_bar);
+        if let Some(b) = self.ids_acc {
+            gpu.free(b);
+        }
         for cl in self.layers.into_iter().flatten() {
             gpu.free(cl.ptrs_bar);
         }

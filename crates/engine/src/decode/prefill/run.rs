@@ -201,6 +201,21 @@ impl<'g> Decoder<'g> {
                     r = self.gpu.record(false)?;
                     let ring_w = mc.ring_moe_w(il, sp_idx % n_ring, &l.moe);
                     self.pf_moe(&mut r, pf, &ring_w, n);
+                    // XT31 harvest: snapshot this layer's routing ids into the accumulator before
+                    // a later layer's route kernel reuses the fam region. Barrier first so the copy
+                    // sees the route kernel's storage writes; real tokens only (padding rows repeat
+                    // the last token and would skew the profile). No-op without `MOE_PRELOAD=1`.
+                    if let Some(acc) = mc.ids_acc.as_ref() {
+                        let (s, _) = moe_s(a.fam, pf_max() as u64, a.wbig, pf.exp_split);
+                        r.barrier();
+                        r.copy_raw(
+                            pf.buf.buf,
+                            s.ids - pf.buf.addr,
+                            acc.buf,
+                            sp_idx as u64 * mc.ids_acc_stride,
+                            nr as u64 * 8 * 4,
+                        );
+                    }
                     sp_idx += 1;
                 } else {
                     self.pf_moe(&mut r, pf, &l.moe, n);
@@ -266,6 +281,16 @@ impl<'g> Decoder<'g> {
         self.gpu.destroy_semaphore(comp_sem);
         res?;
         Ok((None, a.res))
+    }
+
+    /// XT31 (`MOE_PRELOAD=1`): the prompt is fully prefilled — bulk-DMA the top-K profiled experts
+    /// of each non-resident spilled layer into pool slots so decode starts warm. No-op without the
+    /// gate; called by the generate loop between prefill and decoding.
+    pub fn moe_preload(&mut self) -> Result<()> {
+        if let Some(mc) = self.moe_cache.as_mut() {
+            mc.preload(&self.gpu)?;
+        }
+        Ok(())
     }
 
     /// Prefill (TODO 7.1): decodes the prompt tokens `toks` (1 ..= [`PF_MAX`]) at positions `pos ..` in
@@ -391,6 +416,15 @@ impl<'g> Decoder<'g> {
         if let Some(mc) = self.moe_cache.as_mut() {
             let (_, n_ring) = mc.prefill_ring_info();
             if n_ring >= 1 && !mc.spilled.is_empty() {
+                // XT31: fold this chunk's harvested ids into the profile (no-op without the gate).
+                // Rows = PF_LAYERS-filtered spilled count, mirroring run_prefill_ring's copies;
+                // 0 when the ring path fell back to record_prefill (nothing was copied).
+                let n_layers = std::env::var("PF_LAYERS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(N_LAYER);
+                let rows = mc.spilled.iter().filter(|&&il| il < n_layers).count();
+                mc.harvest_fold(nr, rows);
                 mc.reset_after_prefill();
             }
         }
@@ -464,9 +498,10 @@ impl<'g> Decoder<'g> {
         }
         let res_off = pf.a.res - pf.buf.addr;
         // XT29 v2 window B: the gap between the residual region and the planes tail is dead during
-        // decode (head of the fam region) — a second extension range. `attach` floors both offsets
-        // to slot multiples; in the infeasible path `scratch_planes_total == 0`, so B runs to the
-        // scratch end (the planes live in the pool tail there).
+        // decode (head of the fam region) — a second extension range. `attach` requires A's offset
+        // slot-aligned (0 here) and rounds B's start UP to the next slot multiple (XT33); in the
+        // infeasible path `scratch_planes_total == 0`, so B runs to the scratch end (the planes
+        // live in the pool tail there).
         let plan = Self::prefill_plan(self.ctx, pf_max());
         let mut res_sz = 0u64;
         for (name, sz) in &plan.regions {

@@ -324,10 +324,22 @@ impl<'g> Decoder<'g> {
             // XT28 experiment: the pool reclaims the prefill reservation (scratch is aliased out of
             // the pool); keep only a margin for the draft shortlist + tower headroom.
             128 << 20
-        } else if prefill::pf_max() > 1024 {
-            520 << 20
         } else {
-            460 << 20
+            // XT34: exact reserve = the prefill scratch plan + the shortlist. The old constants
+            // (520/460 MiB) stranded ~22 MiB ≈ 13 expert slots in the pool sizing; measured actuals
+            // at serving geometry are scratch 419.4 + PLE/pstep ~16 + shortlist 78.8 = ~514 MiB. The shortlist term
+            // is a configured constant (default `--shortlist` 40960 / cap 8192 → 78.8 MiB measured,
+            // rounded up to 80): both terms are allocated after the pool at load under the same
+            // check, so a config that raises the shortlist must re-audit this constant.
+            // + PLE rows (pf_max * 2048 * 4 B on BAR) + pstep (rounded up): these BAR
+            // allocations also draw on the device budget and were missing from the first
+            // XT34 pass, leaving the post-pool shortlist allocation ~14 MiB short.
+            // + 8 MiB tower margin: the vision tower's device allocation lands after the
+            // shortlist under the same budget check and failed by ~2 MiB at zero margin.
+            Self::prefill_plan(ctx, prefill::pf_max()).bytes()
+                + u64::from(prefill::pf_max()) * 2048 * 4
+                + (1 << 20)
+                + (88 << 20)
         };
         let kv_planes_per = if has_host_moe && kv_slots != 0 {
             AttnCache::slot_planes_bytes(kv_q8, kv_slots).next_multiple_of(256)

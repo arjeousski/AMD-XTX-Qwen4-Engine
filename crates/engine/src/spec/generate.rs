@@ -141,6 +141,8 @@ pub fn generate_in(
             last_ck = pos;
         }
     }
+    // XT31: prefill is done — warm the MoE cache with the profiled top-K experts before decode.
+    dec.moe_preload()?;
     // The next request's history will differ from this sequence somewhere after the prompt: keep the
     // state of this point (unless the request resumed exactly here from a checkpoint).
     if dec.checkpoint_at(np as u32 - 1) != Some(np as u32 - 1) {
