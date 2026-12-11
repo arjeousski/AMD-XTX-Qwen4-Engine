@@ -173,6 +173,14 @@ impl Gpu {
                 .device
                 .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
             self.tally(heap, size, true);
+            if std::env::var("MOE_UNIFY_ARENA").is_ok_and(|v| v == "1") {
+                eprintln!(
+                    "GPUALLOC {:?} {:.2} MiB @ 0x{:x}",
+                    heap,
+                    size as f64 / (1024.0 * 1024.0),
+                    addr
+                );
+            }
             Ok(Buffer {
                 buf,
                 mem,
@@ -227,6 +235,25 @@ pub struct Buffer {
     pub addr: u64,
     pub(crate) ptr: *mut u8,
     pub heap: Heap,
+}
+
+impl Buffer {
+    /// XT28 experiment (`MOE_UNIFY_ARENA=1`): a view of this buffer's memory at `off`..`off+size`.
+    /// Aliases `self`'s allocation - the caller must never free the result.
+    pub fn alias(&self, off: u64, size: u64) -> Buffer {
+        Buffer {
+            buf: self.buf,
+            mem: self.mem,
+            size,
+            addr: self.addr + off,
+            ptr: if self.ptr.is_null() {
+                std::ptr::null_mut()
+            } else {
+                unsafe { self.ptr.add(off as usize) }
+            },
+            heap: self.heap,
+        }
+    }
 }
 
 impl Buffer {

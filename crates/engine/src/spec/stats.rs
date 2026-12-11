@@ -97,6 +97,15 @@ pub struct RoundLog {
     pub draft_ms: f32,
     pub verify_ms: f32,
     pub round_ms: f32,
+    /// Per-round MoeCache delta (XT2 instrumentation): routed-expert misses, DMA runs and bytes,
+    /// wall ms inside `ensure`, and per-layer miss counts (only spilled layers are nonzero).
+    pub moe_misses: u32,
+    pub moe_miss_runs: u16,
+    pub moe_dma_bytes: u32,
+    pub moe_dma_ms: f32,
+    pub moe_layer_misses: [u8; 40],
+    /// Missed `(layer, expert)` IDs this round (XT8 locality probe); empty unless logged.
+    pub moe_miss_ids: Vec<(u8, u16)>,
 }
 
 /// One round sampled by the expert log (TODO B5).

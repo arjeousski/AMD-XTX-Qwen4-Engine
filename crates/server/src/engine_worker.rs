@@ -72,6 +72,10 @@ fn write_rounds(f: &mut impl std::io::Write, prompt: &[u32], seed: u32, g: &spec
             "margins": l.margins.iter().map(|&m| (m as f64 * 1e4).round() / 1e4).collect::<Vec<_>>(),
             "short_miss": l.short_miss,
             "draft_ms": r3(l.draft_ms), "verify_ms": r3(l.verify_ms), "round_ms": r3(l.round_ms),
+            "moe_misses": l.moe_misses, "moe_miss_runs": l.moe_miss_runs,
+            "moe_dma_bytes": l.moe_dma_bytes, "moe_dma_ms": r3(l.moe_dma_ms),
+            "moe_layer_misses": l.moe_layer_misses.as_slice(),
+            "moe_miss_ids": l.moe_miss_ids.iter().map(|&(a, b)| [u32::from(a), u32::from(b)]).collect::<Vec<_>>(),
         });
         r = r.and_then(|_| writeln!(f, "{line}"));
     }
@@ -166,7 +170,15 @@ fn serve(
     };
     let kv_bytes = engine::attn::AttnCache::bytes_hot(opt.ctx, opt.kv_q8, hot) * 11 + slot_head_bytes;
     let pf_bytes = Decoder::prefill_plan_bytes(opt.ctx);
-    let moe_target = (900u64 << 20).max(slot_planes_bytes + (840 << 20));
+    // XT29 C/E experiment: MOE_TARGET_MIB raises the MoeCache target feeding dyn_reserve. With
+    // KV_HOT shrunk, raising it by the freed bytes keeps the reserve (and the spill set) constant
+    // while the pool grows; alone it spills one more layer (zero-sum reshuffle). Inert by default.
+    let moe_base = std::env::var("MOE_TARGET_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(900)
+        << 20;
+    let moe_target = moe_base.max(slot_planes_bytes + (840 << 20));
     let dyn_reserve = kv_bytes + pf_bytes + (175 << 20) + moe_target + gpu::DEVICE_KEEP;
     let reserve = opt.reserve.max(dyn_reserve);
     let (dw, _) = engine::weights::load(&g, &w.model, reserve).map_err(failure)?;

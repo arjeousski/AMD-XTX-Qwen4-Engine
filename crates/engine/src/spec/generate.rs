@@ -18,6 +18,19 @@ pub fn generate_in(
     assert!(!prompt.is_empty() && cfg.n > 0);
     cfg.depth.check();
     assert!(cfg.params.n_hist as usize <= crate::sample::MAX_HIST);
+    // XT11 phase 1: gated per-request expert-footprint logging (MOE_FOOTPRINT_LOG=path,
+    // MOE_FOOTPRINT_EVERY=N windows). Inert when unset; sampled windows take the non-split
+    // path and skip MoeCache updates, which only perturbs probe runs.
+    let fp_path = std::env::var("MOE_FOOTPRINT_LOG").ok();
+    let mut fp_hist = None;
+    if fp_path.is_some() {
+        let every: u32 = std::env::var("MOE_FOOTPRINT_EVERY")
+            .ok()
+            .and_then(|e| e.parse().ok())
+            .unwrap_or(8);
+        dec.set_expert_log(every)?;
+        fp_hist = Some(vec![[0u32; 256]; crate::decode::N_LAYER]);
+    }
     let ple = |seq: &[u32], cur: u32| {
         let n = seq.len();
         let prev = [
@@ -156,6 +169,8 @@ pub fn generate_in(
         *t = now;
         d
     };
+    // per-round MoeCache deltas for the round log (XT2): snapshot at each logged boundary
+    let mut moe_prev = dec.moe_stats().unwrap_or_default();
     while seq.len() - np < cfg.n && !eog {
         if cancelled || gone() {
             cancelled = true;
@@ -218,6 +233,10 @@ pub fn generate_in(
             let round_s = t_round.elapsed().as_secs_f32();
             st.round_s.push(round_s);
             if cfg.round_log {
+                let cur = dec.moe_stats().unwrap_or_default();
+                let md = cur.delta(&moe_prev);
+                moe_prev = cur;
+                let miss_ids = dec.moe_miss_ids().unwrap_or_default();
                 st.log.push(RoundLog {
                     pos: (pos0 - 1) as u32,
                     source: DraftSource::None,
@@ -231,6 +250,12 @@ pub fn generate_in(
                     draft_ms: (1e3 * draft_s) as f32,
                     verify_ms: (1e3 * trunk_s) as f32,
                     round_ms: 1e3 * round_s,
+                    moe_misses: md.misses as u32,
+                    moe_miss_runs: md.miss_runs as u16,
+                    moe_dma_bytes: md.dma_bytes as u32,
+                    moe_dma_ms: (1e3 * md.dma_s) as f32,
+                    moe_layer_misses: md.layer_misses.map(|m| m.min(255) as u8),
+                    moe_miss_ids: miss_ids,
                 });
             }
             continue;
@@ -363,6 +388,10 @@ pub fn generate_in(
         let round_s = t_round.elapsed().as_secs_f32();
         st.round_s.push(round_s);
         if cfg.round_log {
+            let cur = dec.moe_stats().unwrap_or_default();
+            let md = cur.delta(&moe_prev);
+            moe_prev = cur;
+            let miss_ids = dec.moe_miss_ids().unwrap_or_default();
             st.log.push(RoundLog {
                 pos: (pos0 - n_cols) as u32,
                 source,
@@ -376,9 +405,23 @@ pub fn generate_in(
                 draft_ms: (1e3 * draft_s) as f32,
                 verify_ms: (1e3 * trunk_s) as f32,
                 round_ms: 1e3 * round_s,
+                moe_misses: md.misses as u32,
+                moe_miss_runs: md.miss_runs as u16,
+                moe_dma_bytes: md.dma_bytes as u32,
+                moe_dma_ms: (1e3 * md.dma_s) as f32,
+                moe_layer_misses: md.layer_misses.map(|m| m.min(255) as u8),
+                moe_miss_ids: miss_ids,
             });
         }
         if let Some(e) = experts {
+            if let Some(h) = fp_hist.as_mut() {
+                let per = 8 * e.cols as usize;
+                for il in 0..crate::decode::N_LAYER {
+                    for &x in &e.ids[il * per..(il + 1) * per] {
+                        h[il][x as usize] += 1;
+                    }
+                }
+            }
             st.experts.push(ExpertRound {
                 cols: e.cols as u8,
                 taken: n_cols as u8,
@@ -395,6 +438,43 @@ pub fn generate_in(
     plan.mark(&mut sess.seq);
     sess.spec = spec;
     sess.np = np;
+    if let (Some(path), Some(h)) = (&fp_path, fp_hist.as_ref()) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let mut line = format!(
+                "{{\"t_ms\": {:.1}, \"prompt_n\": {}, \"gen\": {}, \"layers\":[",
+                t0.elapsed().as_secs_f64() * 1e3,
+                prompt.len(),
+                seq.len().saturating_sub(np)
+            );
+            for il in 0..crate::decode::N_LAYER {
+                let mut sorted = h[il];
+                sorted.sort_unstable_by(|a, b| b.cmp(a));
+                let acc: u64 = h[il].iter().map(|&x| x as u64).sum();
+                let uniq = h[il].iter().filter(|&&x| x > 0).count();
+                let top64: u64 = sorted[..64].iter().map(|&x| x as u64).sum();
+                let top128: u64 = sorted[..128].iter().map(|&x| x as u64).sum();
+                line.push_str(&format!(
+                    "{{\"il\":{},\"acc\":{},\"uniq\":{},\"top64\":{:.1},\"top128\":{:.1}}},",
+                    il,
+                    acc,
+                    uniq,
+                    100.0 * top64 as f64 / acc.max(1) as f64,
+                    100.0 * top128 as f64 / acc.max(1) as f64
+                ));
+            }
+            if line.ends_with(',') {
+                line.pop();
+            }
+            line.push_str("]}");
+            let _ = writeln!(f, "{line}");
+        }
+        let _ = dec.set_expert_log(0);
+    }
     Ok(Generated {
         tokens: seq[np..].to_vec(),
         eog,

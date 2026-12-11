@@ -212,6 +212,10 @@ pub struct Decoder<'g> {
     kv_slots: u32,
     slotbufs: Vec<Buffer>,
     slot_top: [u32; 2],
+    /// XT29 (`MOE_SCRATCH_POOL=1`): per-cache and total deep-KV plane bytes when the planes live at
+    /// the prefill scratch tail (0 = planes in the MoE pool tail, the default geometry).
+    scratch_planes_per: u64,
+    scratch_planes_total: u64,
     /// Sequences with images (TODO V6): `u32 [cell][4]` = M-RoPE position (t, y, x, -) of every cell.
     mpos: Option<Buffer>,
     /// (cell, delta): every cell from `cell` on holds the text position `cell - delta` three times.

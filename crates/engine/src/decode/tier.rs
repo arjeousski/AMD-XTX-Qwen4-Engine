@@ -194,6 +194,9 @@ impl<'g> Decoder<'g> {
         {
             mc.set_kv_active(!shallow);
         }
+        if crate::moe_cache::unify_arena() {
+            eprintln!("TIER_BEFORE pos={pos} n={n} shallow={shallow}");
+        }
         if self.kv_slots != 0 {
             // A slot holds a block of the sequence it was filled on. Blocks get slots only when they are
             // whole below `position of column 0 + HOT_AHEAD − ring`; `slot_top` is the highest such

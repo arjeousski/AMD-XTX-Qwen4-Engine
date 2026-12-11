@@ -82,10 +82,31 @@ struct CachedLayer {
     stride: [u64; 3],
 }
 
+/// XT28 experiment gate (`MOE_UNIFY_ARENA=1`): the MoeCache pool doubles as the prefill-scratch
+/// arena. The load-time head reservation shrinks to a margin, decode slot capacity spans the whole
+/// pool, and the prefill scratch is aliased at a fixed offset past the single ring slot.
+pub(crate) fn unify_arena() -> bool {
+    std::env::var("MOE_UNIFY_ARENA").is_ok_and(|v| v == "1")
+}
+
+/// XT28 bisect sub-knob: `MOE_UNIFY_ALIAS=0` keeps the grown pool but allocates the prefill
+/// scratch as a separate buffer (tests pool growth without aliasing).
+pub(crate) fn unify_alias() -> bool {
+    !std::env::var("MOE_UNIFY_ALIAS").is_ok_and(|v| v == "0")
+}
+
+/// XT29 experiment: extend the decode expert pool over the prefill scratch (and move the deep-KV
+/// slot planes there too). Inert by default; see `MoeCache::attach`.
+pub(crate) fn scratch_pool() -> bool {
+    std::env::var("MOE_SCRATCH_POOL").ok().as_deref() == Some("1")
+}
+
 pub struct MoeCache {
     pool: Buffer,
     pub ids_bar: Buffer,
     copy_cmd: ReusableCmd,
+    /// Missed `(layer, expert)` IDs since the last [`take_miss_ids`]; XT8 locality probe, capped.
+    miss_ids: std::cell::RefCell<Vec<(u8, u16)>>,
     slot_bytes: u64,
     up_off: u64,
     down_off: u64,
@@ -100,6 +121,16 @@ pub struct MoeCache {
     tick: u64,
     last_used: Vec<u64>,
     owner: Vec<(u16, u16)>,
+    /// XT29 (`MOE_SCRATCH_POOL=1`): slots `[ext_n_pool, n_slots_max)` live in a foreign buffer
+    /// (the prefill scratch) instead of `pool`; `None` = no extension.
+    ext_buf: Option<vk::Buffer>,
+    ext_base: u64,
+    ext_n_pool: usize,
+    /// XT29 v2 window B: the second extension range `[res_end, planes_start)` (dead fam head).
+    ext_a_n: usize,
+    ext_b_off: u64,
+    ext_b_base: u64,
+    ext_b_n: usize,
     slot_of: Vec<[u16; N_EXP]>,
     freq: Vec<[u16; N_EXP]>,
     pub stats: MoeCacheStats,
@@ -185,7 +216,13 @@ impl MoeCache {
         let avail = free_dev.saturating_sub(head_reserve + gpu::DEVICE_KEEP);
         let max_experts = (spilled.len() * N_EXP) as u64;
         let kv_planes_bytes = kv_planes_bytes.next_multiple_of(256);
-        let n_slots_max = (avail / slot_bytes).min(max_experts).min(u16::MAX as u64 - 1) as usize;
+        let mut n_slots_max = (avail / slot_bytes)
+            .min(max_experts)
+            .min(u16::MAX as u64 - 1) as usize;
+        // XT6 measurement knob (WIP, uncommitted): cap the pool to simulate a promotion's slot loss.
+        if let Ok(cap) = std::env::var("MOE_SLOTS_MAX") {
+            n_slots_max = n_slots_max.min(cap.parse().expect("MOE_SLOTS_MAX: slots"));
+        }
         let pool_bytes = (n_slots_max as u64 * slot_bytes).max(kv_planes_bytes);
         let n_slots_deep = ((pool_bytes.saturating_sub(kv_planes_bytes)) / slot_bytes)
             .min(n_slots_max as u64) as usize;
@@ -217,6 +254,15 @@ impl MoeCache {
             }
         );
 
+        if unify_arena() {
+            eprintln!(
+                "MOE_UNIFY_ARENA: pool @ 0x{:x} {:.1} MiB; kv planes base = pool+{:.1} MiB; deep slot end = pool+{:.1} MiB",
+                pool.addr,
+                pool_bytes as f64 / (1024.0 * 1024.0),
+                (pool_bytes - kv_planes_bytes) as f64 / (1024.0 * 1024.0),
+                (n_slots_deep as u64 * slot_bytes) as f64 / (1024.0 * 1024.0),
+            );
+        }
         Ok(Some(MoeCache {
             pool,
             ids_bar,
@@ -235,9 +281,17 @@ impl MoeCache {
             tick: 0,
             last_used: vec![0u64; n_slots_max],
             owner: vec![(NONE, NONE); n_slots_max],
+            ext_buf: None,
+            ext_base: 0,
+            ext_n_pool: n_slots_max,
+            ext_a_n: 0,
+            ext_b_off: 0,
+            ext_b_base: 0,
+            ext_b_n: 0,
             slot_of: vec![[NONE; N_EXP]; layers.len()],
             freq: vec![[0u16; N_EXP]; layers.len()],
             stats: MoeCacheStats::default(),
+            miss_ids: std::cell::RefCell::new(Vec::new()),
         }))
     }
 
@@ -405,6 +459,10 @@ impl MoeCache {
                 }
                 miss_experts[n_miss_exp] = e;
                 n_miss_exp += 1;
+                let mut log = self.miss_ids.borrow_mut();
+                if log.len() < 512 {
+                    log.push((layer_idx as u8, e as u16));
+                }
             }
         }
 
@@ -439,7 +497,7 @@ impl MoeCache {
             self.slot_of[layer_idx][e as usize] = slot;
             self.last_used[slot as usize] = t;
 
-            let dst_base = self.pool.addr + (slot as u64) * self.slot_bytes;
+            let (_, _, dst_base) = self.slot_dst(slot as u64);
             let cl = self.layers[layer_idx].as_mut().unwrap();
             Self::write_expert_ptrs(
                 cl,
@@ -455,21 +513,27 @@ impl MoeCache {
             let t_dma = Instant::now();
             self.stats.miss_runs += 1;
             let cl = self.layers[layer_idx].as_ref().unwrap();
-            let pool_buf = self.pool.buf;
-            let slot_bytes = self.slot_bytes;
             let offs = [0u64, self.up_off, self.down_off];
+            // XT29: a miss may live in the pool or in the scratch extension.
+            let dsts: Vec<(vk::Buffer, u64)> = misses[..n_miss]
+                .iter()
+                .map(|&(_, slot)| {
+                    let (b, off, _) = self.slot_dst(slot as u64);
+                    (b, off)
+                })
+                .collect();
             let exp_bytes = cl.stride[0] + cl.stride[1] + cl.stride[2];
             self.stats.dma_bytes += (n_miss as u64) * exp_bytes;
             gpu.run_reusable(&self.copy_cmd, |r| {
-                for &(e, slot) in &misses[..n_miss] {
-                    let dst_base = (slot as u64) * slot_bytes;
+                for (i, &(e, _)) in misses[..n_miss].iter().enumerate() {
+                    let (buf, dst_base) = dsts[i];
                     let eu = e as u64;
                     for k in 0..3 {
                         let sz = cl.stride[k];
                         r.copy_raw(
                             cl.host_buf[k],
                             cl.host_off[k] + eu * sz,
-                            pool_buf,
+                            buf,
                             dst_base + offs[k],
                             sz,
                         );
@@ -480,6 +544,124 @@ impl MoeCache {
             self.stats.dma_s += t_dma.elapsed().as_secs_f64();
         }
         Ok(())
+    }
+    /// (buffer handle, offset within it, device address) of a slot's first byte. XT29: slots at or
+    /// past `ext_n_pool` live in the borrowed scratch extension instead of `pool`.
+    fn slot_dst(&self, slot: u64) -> (vk::Buffer, u64, u64) {
+        if (slot as usize) < self.ext_n_pool {
+            let off = slot * self.slot_bytes;
+            (self.pool.buf, off, self.pool.addr + off)
+        } else {
+            let k = slot - self.ext_n_pool as u64;
+            let ext = self.ext_buf.expect("extension slot without attach");
+            if (k as usize) < self.ext_a_n {
+                let off = k * self.slot_bytes;
+                (ext, off, self.ext_base + off)
+            } else {
+                let k2 = k - self.ext_a_n as u64;
+                let off = self.ext_b_off + k2 * self.slot_bytes;
+                (ext, off, self.ext_b_base + k2 * self.slot_bytes)
+            }
+        }
+    }
+
+    /// XT29 (`MOE_SCRATCH_POOL=1`): extend the slot space over two ranges of a foreign buffer (the
+    /// prefill scratch) — A `[off_a, off_a+bytes_a)` (the leading xn/partials window) and B
+    /// `[off_b, off_b+bytes_b)` (the dead fam head between residual and the planes tail). Offsets
+    /// are floored to slot multiples, byte counts by division. The host copies stay authoritative,
+    /// so [`Self::invalidate_extra`] can drop every extension slot wholesale before the buffer is
+    /// clobbered. No-op when already attached or when the two ranges fit fewer than 32 slots. If
+    /// the build-time feasibility check failed (planes stayed in the pool tail), `set_kv_active`
+    /// still shrinks to `n_slots_deep`, which excludes the extension — safe, just silently lossy.
+    pub(crate) fn attach(
+        &mut self,
+        buf: &Buffer,
+        off_a: u64,
+        bytes_a: u64,
+        off_b: u64,
+        bytes_b: u64,
+    ) {
+        if self.ext_buf.is_some() {
+            return;
+        }
+        let na = (bytes_a / self.slot_bytes) as usize;
+        let nb = (bytes_b / self.slot_bytes) as usize;
+        if na + nb < 32 {
+            return;
+        }
+        let extra = na + nb;
+        self.owner.resize(self.n_slots_max + extra, (NONE, NONE));
+        self.last_used.resize(self.n_slots_max + extra, 0);
+        self.ext_buf = Some(buf.buf);
+        self.ext_base = buf.addr + (off_a / self.slot_bytes) * self.slot_bytes;
+        self.ext_a_n = na;
+        let off_b = (off_b / self.slot_bytes) * self.slot_bytes;
+        self.ext_b_off = off_b;
+        self.ext_b_base = buf.addr + off_b;
+        self.ext_b_n = nb;
+        self.ext_n_pool = self.n_slots_max;
+        self.n_slots_max += extra;
+        self.n_slots = self.n_slots_max;
+        eprintln!(
+            "MOE_SCRATCH_POOL: +{} extension slots (A {} slots/{:.1} MiB @ 0x{:x}; B {} slots/{:.1} MiB @ 0x{:x}); {} slots total, ring {}",
+            extra,
+            na,
+            (na as u64 * self.slot_bytes) as f64 / (1024.0 * 1024.0),
+            self.ext_base,
+            nb,
+            (nb as u64 * self.slot_bytes) as f64 / (1024.0 * 1024.0),
+            self.ext_b_base,
+            self.n_slots_max,
+            self.prefill_ring_info().1
+        );
+    }
+
+    pub(crate) fn ext_attached(&self) -> bool {
+        self.ext_buf.is_some()
+    }
+
+    /// XT29: drop every cached expert that lives in the scratch extension — the buffer is about to
+    /// be clobbered by prefill compute or the vision tower. Host copies stay authoritative, so the
+    /// experts are simply re-DMA'd on their next miss; `filled` rewinds to the pool boundary so the
+    /// extension refills before any main-pool victim is picked.
+    pub(crate) fn invalidate_extra(&mut self) {
+        if self.ext_buf.is_none() {
+            return;
+        }
+        for s in self.ext_n_pool..self.n_slots_max {
+            let (old_l, old_e) = self.owner[s];
+            if old_l != NONE {
+                self.slot_of[old_l as usize][old_e as usize] = NONE;
+                let old_cl = self.layers[old_l as usize].as_mut().unwrap();
+                let oe = old_e as u64;
+                Self::write_expert_ptrs(
+                    old_cl,
+                    old_e as usize,
+                    [
+                        old_cl.host_addr[0] + oe * old_cl.stride[0],
+                        old_cl.host_addr[1] + oe * old_cl.stride[1],
+                        old_cl.host_addr[2] + oe * old_cl.stride[2],
+                    ],
+                );
+                self.owner[s] = (NONE, NONE);
+                self.last_used[s] = 0;
+            }
+        }
+        self.filled = self.filled.min(self.ext_n_pool);
+    }
+
+    /// Removes and returns the missed `(layer, expert)` IDs accumulated since the last call
+    /// (XT8 locality probe; capped between snapshots).
+    pub fn take_miss_ids(&self) -> Vec<(u8, u16)> {
+        std::mem::take(&mut *self.miss_ids.borrow_mut())
+    }
+
+    pub(crate) fn pool_buf(&self) -> &Buffer {
+        &self.pool
+    }
+
+    pub(crate) fn pool_size(&self) -> u64 {
+        self.pool.size
     }
 
     /// Returns `(layer_bytes, n_ring)` for borrowing `self.pool` as a 1- or 2-slot prefill ring.
@@ -496,13 +678,18 @@ impl MoeCache {
         } else {
             self.pool.size
         };
-        let n_ring = if usable >= 2 * layer_bytes {
+        let mut n_ring = if usable >= 2 * layer_bytes {
             2
         } else if usable >= layer_bytes {
             1
         } else {
             0
         };
+        // XT28 experiment: the prefill scratch is aliased out of this pool past the ring zone, so
+        // the ring can never use more than one slot (two would overlap the scratch region).
+        if unify_arena() {
+            n_ring = n_ring.min(1);
+        }
         (layer_bytes, n_ring)
     }
 

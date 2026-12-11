@@ -349,6 +349,8 @@ pub(super) struct Prefill {
     /// from `gemm.split` only with `PF_F16=dense`.
     exp_split: bool,
     pub(super) buf: Buffer,
+    /// XT28 experiment (`MOE_UNIFY_ARENA=1`): `buf` aliases the MoeCache pool - never free it.
+    pub(super) arena_alias: bool,
     /// Debug (`PF_EXACT=1`): every GEMM runs as exact f32 mat-vecs (4 tokens per dispatch) instead, so
     /// the chunk differs from token-by-token decoding only by the order of f32 sums.
     exact: bool,

@@ -318,19 +318,34 @@ impl<'g> Decoder<'g> {
         );
         assert_eq!(ples.len(), toks.len() * 2048);
         assert_eq!(self.awaiting, 0, "accept() the last window first");
+        if crate::moe_cache::unify_arena() {
+            eprintln!("PFCHUNK pos={pos} nr={nr} mtp={mtp}");
+        }
+        // XT29: prefill compute (and the vision-tower borrow) clobber the scratch — drop cached
+        // extension experts and force the deep-KV plane maps to rebuild before anything reads them.
+        self.invalidate_scratch_caches()?;
         self.flush()?;
         self.tier_before(tier::TRUNK, pos, n)?;
         if mtp {
             self.tier_before(tier::MTP, pos, n)?;
         }
+        let mut pf_fresh = false;
         let mut pf = match self.pf.take() {
             Some(p) => p,
-            None => Box::new(Prefill::new(
-                self.gpu,
-                self.ctx,
-                self.kv_hot().unwrap_or(0),
-            )?),
+            None => {
+                pf_fresh = true;
+                Box::new(Prefill::new(
+                    self.gpu,
+                    self.ctx,
+                    self.kv_hot().unwrap_or(0),
+                    self.moe_cache.as_ref(),
+                )?)
+            }
         };
+        if pf_fresh {
+            // XT29: a scratch created here (the server path creates it at load) extends the pool.
+            self.attach_scratch_pool(&pf)?;
+        }
         pf.img_on = !images.is_empty();
         if pf.img_on {
             if pf.img.is_none() {
@@ -426,12 +441,84 @@ impl<'g> Decoder<'g> {
     /// it fails the load (`OutOfBudget`) instead of the first long prompt.
     pub fn prefill_alloc(&mut self) -> Result<()> {
         if self.pf.is_none() {
-            self.pf = Some(Box::new(Prefill::new(
+            let pf = Box::new(Prefill::new(
                 self.gpu,
                 self.ctx,
                 self.kv_hot().unwrap_or(0),
-            )?));
+                self.moe_cache.as_ref(),
+            )?);
+            self.attach_scratch_pool(&pf)?;
+            self.pf = Some(pf);
         }
+        Ok(())
+    }
+
+    /// XT29 experiment (`MOE_SCRATCH_POOL=1`): borrow the prefill scratch as expert-slot extension
+    /// and deep-KV plane home. The leading window `[0, res_off)` hosts extension slots — the xn /
+    /// partials working regions are idle between prefills, and the vision tower already treats the
+    /// whole scratch as borrowable; the scratch tail hosts the KV slot planes; the residual region
+    /// stays reserved because the `HSrc::Chunk` rows in it are read by `draft()` during decode.
+    fn attach_scratch_pool(&mut self, pf: &Prefill) -> Result<()> {
+        if !crate::moe_cache::scratch_pool() {
+            return Ok(());
+        }
+        let res_off = pf.a.res - pf.buf.addr;
+        // XT29 v2 window B: the gap between the residual region and the planes tail is dead during
+        // decode (head of the fam region) — a second extension range. `attach` floors both offsets
+        // to slot multiples; in the infeasible path `scratch_planes_total == 0`, so B runs to the
+        // scratch end (the planes live in the pool tail there).
+        let plan = Self::prefill_plan(self.ctx, pf_max());
+        let mut res_sz = 0u64;
+        for (name, sz) in &plan.regions {
+            if name.contains("residual") {
+                res_sz = *sz;
+                break;
+            }
+        }
+        let planes_start = pf.buf.size.saturating_sub(self.scratch_planes_total);
+        let mut mc = self.moe_cache.take();
+        let attached = mc.as_ref().is_some_and(|m| m.ext_attached());
+        if !attached && let Some(mc) = mc.as_mut() {
+            mc.attach(
+                &pf.buf,
+                0,
+                res_off,
+                res_off + res_sz,
+                planes_start.saturating_sub(res_off + res_sz),
+            );
+        }
+        self.moe_cache = mc;
+        if attached || self.scratch_planes_total == 0 {
+            return Ok(());
+        }
+        // Deep-KV planes move to the scratch tail: re-base every cache and re-record, since the
+        // attention commands were recorded against the pool-tail bases (or none).
+        let base = pf.buf.addr + pf.buf.size - self.scratch_planes_total;
+        let mut idx = 0u64;
+        for l in &mut self.layers {
+            if let Mixer::Attn(_, ref mut c) = l.mixer {
+                c.slot_planes = base + idx * self.scratch_planes_per;
+                idx += 1;
+            }
+        }
+        self.mtp.cache.slot_planes = base + idx * self.scratch_planes_per;
+        self.rerecord_all()?;
+        Ok(())
+    }
+
+    /// XT29: prefill compute and the vision-tower borrow clobber the scratch, so cached experts in
+    /// the extension are dropped and the deep-KV plane maps are forced to rebuild on the next
+    /// `tier_before` (`slot_top = [u32::MAX; 2]` is the existing `tier_replaced` trick). The MTP
+    /// group's `slots_clear` rides its own `tier_before(MTP)` (prefill with mtp, or draft entry) —
+    /// implicit but covered: both fire before any decode reads the maps.
+    pub(in crate::decode) fn invalidate_scratch_caches(&mut self) -> Result<()> {
+        if !crate::moe_cache::scratch_pool() {
+            return Ok(());
+        }
+        if let Some(mc) = self.moe_cache.as_mut() {
+            mc.invalidate_extra();
+        }
+        self.slot_top = [u32::MAX; 2];
         Ok(())
     }
 

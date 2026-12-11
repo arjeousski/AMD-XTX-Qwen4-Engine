@@ -120,18 +120,55 @@ fn main() {
     };
 
     let g = Gpu::new().unwrap();
-    // Reserve ≈ the server's dyn_reserve at ctx 262144: the plan then splits weights device/host like
-    // serving (host tensors appear) and the tiered KV cache (~1.15 GiB) fits the headroom. With 1 GiB the
-    // whole model stayed on the card and Decoder::with_kv died OutOfBudget (measured 2026-12-09).
-    let (dw, _) = load(&g, &w.model, 2550u64 << 20).unwrap();
-    let mut dec = Decoder::with_kv(
+    // XT3: mirror serving's dyn_reserve (engine_worker.rs) so the MoeCache pool sizes like serving's.
+    // The flat 2550 MiB reserve packed weights onto the card and left the pool ~331 slots against
+    // serving's ~580 at ctx 262144, making expert numbers pessimistic. `hot` follows serving: the
+    // KV_HOT env default, else a 65536 ring above 65536 and ctx below it.
+    let kv_q8 = true;
+    let hot = if std::env::var_os("KV_HOT").is_some() {
+        engine::attn::kv_hot(ctx, kv_q8)
+    } else if ctx > 65536 {
+        65536
+    } else {
+        ctx
+    };
+    let slots = if hot < ctx {
+        engine::attn::kv_slots(ctx, hot)
+    } else {
+        0
+    };
+    let slot_head_bytes = if slots != 0 {
+        engine::attn::AttnCache::slot_head_bytes(ctx, slots) * 11
+    } else {
+        0
+    };
+    let slot_planes_bytes = if slots != 0 {
+        engine::attn::AttnCache::slot_planes_bytes(kv_q8, slots).next_multiple_of(256) * 11
+    } else {
+        0
+    };
+    let kv_bytes = engine::attn::AttnCache::bytes_hot(ctx, kv_q8, hot) * 11 + slot_head_bytes;
+    let pf_bytes = Decoder::prefill_plan_bytes(ctx);
+    // XT29 C/E experiment: MOE_TARGET_MIB raises the MoeCache target feeding dyn_reserve. With
+    // KV_HOT shrunk, raising it by the freed bytes keeps the reserve (and the spill set) constant
+    // while the pool grows; alone it spills one more layer (zero-sum reshuffle). Inert by default.
+    let moe_base = std::env::var("MOE_TARGET_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(900)
+        << 20;
+    let moe_target = moe_base.max(slot_planes_bytes + (840 << 20));
+    let dyn_reserve = kv_bytes + pf_bytes + (175 << 20) + moe_target + gpu::DEVICE_KEEP;
+    let (dw, _) = load(&g, &w.model, dyn_reserve).unwrap();
+    let mut dec = Decoder::with_tier(
         &g,
         &dw,
         ctx,
         w.cfg.rms_eps,
         w.cfg.rope_freq_base as f32,
         false,
-        true,
+        kv_q8,
+        hot,
     )
     .unwrap();
     let sp = tok.special_ids();
@@ -310,7 +347,12 @@ fn main() {
             let m_run = runs.iter().sum::<f64>() / 24.0;
             println!(
                 "  host phases per round: window call {:.0} µs = tier {:.0} + ensure {:.0} ({} calls) + runs {:.0} ({} calls) + rest {:.0}",
-                m_wall, m_tier, m_ens, ensure.len(), m_run, runs.len(),
+                m_wall,
+                m_tier,
+                m_ens,
+                ensure.len(),
+                m_run,
+                runs.len(),
                 m_wall - m_tier - m_ens - m_run,
             );
             dec.set_phases(false);

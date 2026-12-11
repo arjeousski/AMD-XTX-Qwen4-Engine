@@ -457,6 +457,10 @@ impl<'g> Decoder<'g> {
         self.awaiting = 0;
         self.h_src = HSrc::Zero;
         self.mtp_pos = 0;
+        // XT29: the sequence is empty — drop cached experts in the scratch extension and force the
+        // deep-KV plane maps to rebuild, so a direct vit-encode→step path (no prefill_cells in
+        // between) cannot carry stale pointers into scratch the vision tower may have clobbered.
+        self.invalidate_scratch_caches()?;
         let (states, scratch, win) = (&self.states, &self.scratch, self.ple_win);
         self.gpu.once(|r| {
             r.fill(&states.buffer, 0, states.buffer.size, 0);

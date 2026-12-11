@@ -189,12 +189,23 @@ pub fn plan_with_budget(model: &Model, bar: bool, device_budget: Option<u64>) ->
         &mut placements,
     );
 
+    // XT13 A/B knob (WIP, uncommitted): MOE_SPILL_FORCE=<csv> pins these trunk blocks to Host
+    // regardless of the device budget; the rest still follow the greedy fit.
+    let spill_force: Vec<usize> = std::env::var("MOE_SPILL_FORCE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default();
+
     let mut host_exps = Vec::new();
     for blk in group_order {
         let grp = &exp_groups[&blk];
         let fits = match device_budget {
             None => true,
-            Some(max_b) => simulate_device_bytes(grp, ts, &arenas, cur_dev) <= max_b,
+            Some(max_b) => {
+                !spill_force.contains(&blk)
+                    && simulate_device_bytes(grp, ts, &arenas, cur_dev) <= max_b
+            }
         };
         if fits {
             append_to_arenas(

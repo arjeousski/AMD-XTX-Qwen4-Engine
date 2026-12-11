@@ -28,6 +28,8 @@ High-level log of every XT probe; detail and method notes live in the entries be
 - **XT18** README serving-table refresh: long128k decode 214 tok/s, long250k prefill 1,992 tok/s / TTFT 125.5 s; README restructured to lead with the XT derivative work + new `7900xt.md` (committed `20b5bf7`, `83c8ad5`).
 - **XT23** post-merge re-runs: spill-set A/B still **TIE** at n=6 on the merged binary (long static 199.7±5.0 vs alt1 204.3±6.6 tok/s, p>0.2; misses/DMA/acceptance identical) → **KEEP {15,19,20,24} confirmed**. Depth-3 tool-call **verified positive**: a real tools request runs 221.7 vs 177.2 tok/s with `--no-call-margins` (+25%, same 52 tokens in 39 vs 48 call rounds) — the old prose "toolcall" payload never triggered Region::Call (no tools array), which is why the feature looked untestable.
 - **XT25** post-merge verification at `0817716`: README bench re-run — long decode flat/+1.4%, short −5.8 % single-run (noise band), **no regressions**; GPU ignored tests (load, attn_score_mm, attn_sparse) pass; **first-ever CPU parity run on this box** — modes B/C pass on all 5 workloads (argmax identical to llama.cpp CPU), strict mode A fails chat/code/long with no possible upstream baseline (hybrid-layout model); `PARK_BUDGET` became a `PARK_BUDGET_GIB` env knob (default 4 = upstream, box yaml sets 10) and upstream's `room` test is budget-relative.
+- **XT28** reclaim prefill scratch for MoE slots during decode (**parked — built as experiment; cold-block decode corrupts under the aliased arena**): a unified arena (pool 944 + scratch 419 MiB) is budget-neutral — `dyn_reserve` already reserves both — and would let decode span slots over the whole arena: ~581→~840 short ctx / ~465→~725 long (+45 %/+56 % capacity). Safe because prefill never reads slots and `reset_after_prefill` (run.rs:379) makes the cache cold at every decode start. Expected ~2–4 % decode — first candidate above the noise floor, unproven. **Incompatible with XT9 continuous batching** (interleaved prefill would clobber live slots → corruption, not misses). Feasibility probe **negative — no zero-surgery lever exists**: `PF_MAX_TOK=1024` shrank scratch 419→232 MiB, but the freed reservation was eaten by weights un-spilling layer 15; the pool *shrank* 944→585 MiB (581→360 slots) and the ring degraded 2→1. Only the unified-arena surgery can convert idle decode-time scratch into capacity. **Built as experiment (fork option a):** capacity gain confirmed (+41 %/+52 % slots, spill set unchanged), prefill and shallow decode healthy — but any decode whose prompt crossed the 64K hot ring corrupts on its first step under the aliased arena (deterministic GPUVM fault at an address inside no allocation / u32::MAX token). **Parked**; patches stay in tree gated behind `MOE_UNIFY_ARENA=1` (inert by default). **Superseded by XT29 v2 (`MOE_SCRATCH_POOL=1`)**: pure-cache extension over a separate scratch + plane relocation — built, verified, deep capacity +41 %; the alias topology itself remains dead (see XT29 v2 below).
+- **XT29** swap-managed probe harness built + validated; `amd-engine-test` added to the `llm` group (auto mutual exclusion); the "Bug B" salad-fault scare resolved as a **swap-routing artifact** (payload `model` field → test entry, arena ON — main never saw those requests); **U0 cleared at every tested size** (≤42.3K tokens, cache default and false, natural/salad content); the arena fault is **broader than XT28 recorded**: U1 corrupts at ≥~5K tokens regardless of content (shallow regime, zero decode rounds, constant garbage-pointer VA 0x8585499ff000) → park strengthened; `cache_prompt` defaults true while bench sends false (default ckpt path now spot-checked clean); lessons in AGENTS.md. **v2 (`MOE_SCRATCH_POOL=1`) built + verified (2026-12-10)**: decode expert pool extended over the prefill scratch's leading window (no aliasing) + deep-KV planes relocated to the scratch tail — **645 slots in both modes vs U0's 574 shallow / 458 deep (+41 % deep capacity)**; shallow ladder, deep 79K-token run, and park/unpark resume all token-IDENTICAL to U0; perf A/B n=2 = tie (the gain is headroom, not speed on this workload); see XT29 v2. **Window B (+29 slots → 676) and C (`KV_HOT=32768` + `MOE_TARGET_MIB=1400` → 906 slots, spill set unchanged) measured on long250k: decode −3.8 % round / −17 % DMA, prefill +4 % wall, text IDENTICAL — see XT29 v2 window-B/C. **Main serving switched to SP+A (2026-12-10): 677 slots, ring 2, text-identical; SPA 250K run attributes C's +4 % wall to KV_HOT, not SP invalidation.**
 
 ## Open
 
@@ -414,3 +416,357 @@ High-level log of every XT probe; detail and method notes live in the entries be
     corrupted cargo's fingerprint state (phantom E0425 "cannot find function" errors for functions
     that exist in source, after the worktree build); fixed with a full `cargo clean` + rebuild.
     Worktrees get their own target dir.
+
+- XT28 reclaim prefill scratch for MoE slots during decode (2026-12-10, **candidate — feasibility negative, decision fork open**; artifacts `/tmp/xt28-*`):
+  * **Design**: one unified device arena at load = MoeCache pool (944 MiB) + prefill scratch (419 MiB) ≈ 1363 MiB.
+    Budget-neutral: `dyn_reserve` (engine_worker.rs:172–176) already reserves `pf_bytes` and `moe_target` as separate
+    line items, so unification is a topology-only change. Prefill unchanged — ring keeps the front 830 MiB (`n_ring`=2),
+    scratch takes fixed sub-offsets (the `Addrs` bump map already works in offsets). Decode: slot cap spans the whole
+    arena → ~840 slots short ctx / ~725 long (vs 581/465) = **+45 %/+56 % capacity**.
+  * **Safety (verified in code)**: prefill never reads MoeCache slots (ring views replace them — `pf_moe`);
+    `reset_after_prefill` runs after every prefill (run.rs:379) → the cache is cold at every decode start, so scratch
+    writes clobbering decode-era slot bytes are harmless. The 581↔465 `kv_active` switch (moe_cache.rs:282–306) is
+    already the evict-and-regrow mechanism this generalizes.
+  * **Expected value**: +45 % capacity → cold-tail misses maybe −30–50 % → ~2–4 % decode wall. First candidate above
+    the noise floor where XT13/14/15/23 landed (≤2 %); unproven — house rule: 3× interleaved A/B before believing it.
+  * **XT9 incompatibility**: under continuous batching an interleaved prefill would clobber *live* slots mid-decode →
+    corrupted expert reads (wrong output), not just misses; an evict-before-write protocol would churn the cache toward
+    cold-start levels on mixed traffic. The idea bets that strict phase separation (single-stream serving) persists.
+  * **Dynamic variants considered**: true buffer resize at request boundaries = zero extra bytes (total VRAM is fixed by
+    `dyn_reserve` at load; nothing else can consume freed memory at runtime) + address-instability risk (`ids_bar`,
+    `slot_of`, in-flight command buffers) → rejected. Runtime cap-switching inside a fixed arena = the free version,
+    given `reset_after_prefill` already makes prefill-time eviction costless.
+  * **Probe plan**: stage 1 feasibility — one launch at `PF_MAX_TOK=1024`, check whether the halved scratch
+    reservation grows the pool; stage 2 (only if capacity grew ≥ ~+15 %): 4 interleaved A/B pairs on the long payload.
+  * **Stage-1 result (`/tmp/xt28/feas-B.log`): lever counterproductive — stage 2 void.** `PF_MAX_TOK=1024` shrank
+    prefill scratch 419.4→232.3 MiB as intended, but the freed reservation was eaten by the weights planner: budget
+    17.41→17.59 GiB **un-spilled layer 15** (spill set → [19,20,24], host tensors 12→9 = 1.22 GiB, device 17.55 GiB),
+    and the MoeCache pool *shrank* 944→585 MiB (**581→360 slots**, deep 465→244) with the prefill ring degrading 2→1.
+    The `moe_target` floor protects weights *planning*, not post-load pool allocation. Net: less capacity, a different
+    spill set, halved ring — nothing to measure a growth slope against (XT6 already covers the shrink direction: bad).
+  * **Consequence**: the device budget is strictly zero-sum through the planner — any reservation freed gets eaten by
+    un-spill/re-spill. The only VRAM truly idle during decode is the prefill scratch, and converting it into decode
+    capacity requires the unified-arena topology change itself. **The capacity→misses slope is unmeasurable without
+    surgery.**
+  * **Decision**: user chose (a) — build the unified arena as an experiment. Built behind `MOE_UNIFY_ARENA=1`
+    (+ sub-knob `MOE_UNIFY_ALIAS=0`; cap via the existing `MOE_SLOTS_MAX`): `Buffer::alias()` in gpu/memory.rs;
+    `MoeCache::unify_arena()/pool_buf()/pool_size()`; `pf_head` 520→128 MiB under the gate; `Prefill::new(arena)`
+    aliases the scratch at pool+layer_bytes past the single ring slot (n_ring forced ≤1), falls back to a fresh buffer
+    with a warning; `destroy()` skips the free when aliased. Build clean; gated = inert by default.
+  * **What worked**: startup geometry exactly as designed — pool 944→1335.8 MiB, **822 slots (+41 %)**, deep 465→706
+    (+52 %), spill set unchanged [15,19,20,24] (no confound), ring 1, scratch aliased with no fallback warning.
+    Prefill fully healthy: all 63 chunks of the 128K payload complete (as does 70K). Shallow decode fine ('OK.',
+    85 tok/s). Forced deep-form attention *without* cold blocks (`KV_SHALLOW=0`, tiny prompt) fine (83 tok/s).
+  * **The blocker**: any decode whose prompt crossed the 64K hot ring (cold blocks live in the KV planes) corrupts on
+    its FIRST step: `--spec 2` → `ERROR_DEVICE_LOST`, GPUVM fault at 0x8585499ff000 — an address inside NO allocation
+    (checked against a full `GPUALLOC` dump of every buffer); `--spec 0` → the step completes and the engine samples
+    token u32::MAX (panic indexing the vocab at api.rs:151). Deterministic; identical fault address for 70K and 128K
+    prompts → structural, position-independent. The U0 baseline is clean on all of the same payloads.
+  * **Bisection** (`/tmp/xt28/srv-*.log`, `resp-*`, `rounds-*`): not pool size — case C (pool 1023.8 MiB, clean
+    non-overlapping layout [ring 0–416 | scratch 416–835 | planes 837–1024], ~400 MiB free heap) faults identically;
+    not the free-heap margin — the A′/D′ no-alias variants died earlier at tower load (pf_head=128 + separate scratch
+    leaves <64 MiB free); not MTP/h0 — spec-0 corrupts without ever reading the hidden source; not ring count —
+    prefill completes; not slot-DMA reach — the first round fills only ~32 slots ([0–52 MiB), far from the scratch
+    zone). Remaining suspect: the promote/sparse cold-block machinery reading/writing the pool-tail planes under the
+    aliased geometry. Root-causing it needs kernel-level argument dumps (sel/nsel/map/owner contents, plane bytes) at
+    ~3 min per 70K-payload iteration — beyond this session's budget.
+  * **Verdict: park** (fork option (b), now with evidence instead of extrapolation). The capacity gain is real and
+    large, but the topology change collides with the cold-block attention path in a way that needs deep kernel
+    debugging; and per XT15/XT23 the miss/DMA cost it would reduce is already small (static-vs-alt tie at n=6; DMA
+    ~ms/round), so the ~2–4 % decode ceiling does not justify that surgery budget while XT9 remains open. Patches stay
+    in the working tree, gated and inert (`MOE_UNIFY_ARENA` unset = upstream behavior); scripts saved for resumption
+    (`/tmp/xt28-*.py|sh`, local `.tmp-xt28-*`). Fixed en route: `Buffer::alias()` keeps `ptr` null for device-only
+    pools (`null.add(off)` would fabricate a bogus non-null host pointer).
+
+### XT28 re-verification (2026-12-10 ~18:07, after the Buffer::alias() null-ptr fix)
+
+Re-ran the U1 70K discriminating case against the current binary (includes the alias null-ptr
+fix): **same fault** — GPUVM read fault at 0x8585499ff000 (TCP client, PERMISSION_FAULTS: 3),
+zero MoE lookups, first decode step after two tiny tier_before calls. The blocker is real, not
+the bogus-pointer bug. New clues: a 63.15 MiB HOST allocation (GPUALLOC log) lands between the
+last prefill chunk and the first decode tier_before; the fault VA is deterministic across
+payloads, runs and binaries -> computed or deterministically-uninitialized garbage, not random
+corruption. Park stands; next diagnostic step would be host-side bounds/index tracing in the
+promote/sparse path (needs another engine-down window).
+
+## XT29 — swap-managed probe harness; the "Bug B" scare; U0 cleared; arena fault is broader than recorded
+
+### Harness (built, validated, and used for real)
+- Test entry `amd-engine-test/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` in llama-swap.yaml (alias
+  `amd-engine-test`, ttl 300, `${PORT}`, `--round-log /tmp/amd-engine-test-rounds.jsonl`, env =
+  serving-faithful base + `MOE_UNIFY_ARENA=1`). Later **added to the `llm` group** so loading one
+  engine auto-unloads the other (user request). Group semantics from the binary's embedded docs:
+  `swap: true` = only one member runs at a time; `exclusive: true` = running a member unloads every
+  other group; `persistent` = stays loaded.
+- Scripts on the box: `/tmp/xt29-{setenv.py,variant.sh,bugb*.sh}` with copies in `~/xt-probes/`.
+  `setenv.py "" arena0` drops the arena var → pure-U0 test backend. `variant.sh` v3+ retries the
+  main reload (a "group is shutting down" race appears when reloading main right after unloading
+  another llm member).
+
+### The scare: "Bug B" — salad payloads faulted what I believed was main (U0)
+- After the 20:49 reboot wiped `/tmp` (tmpfs!), I regenerated the 70K-class payload as a random
+  common-word salad: 240K chars ≈ **42.3K tokens** (5.66 c/t — NOT the original's dense 3.46 c/t).
+- "Faults on main": full-70k (42.3K) and slice100k (17.7K) → `ERROR_DEVICE_LOST`. Felt like a
+  production bug in the DEFAULT serving path: `cache_prompt` defaults to **true** (chat.rs:96) while
+  bench_7900xt.py sends false — i.e. bench never exercised the ckpt/park session path at scale.
+- User-supplied dmesg: GPUVM fault at **0x8585499ff000 — the same VA as XT28 Bug A**; TCP (shader)
+  client read; `ring comp_1.3.0 timeout, but soft recovered` ~60 s later (the 63 s response delay).
+- **Resolution: swap routing.** The payload JSON carried `"model":"amd-engine-test"` (harness
+  default), so those requests were routed to the TEST entry — whose env at the time was base =
+  arena ON. Group-swap unloaded main when test loaded (pid/port dynamics + journal confirm). Main
+  never saw them; there was never a U0 fault.
+
+### U0 cleared (true U0: test backend with `arena0` env, explicit `cache_prompt:true`)
+- natural prose 19.7K ✓ · salad 5.3K ✓ · salad 17.7K ✓ · **salad 42.3K ✓ (107 completion tokens,
+  65 rounds logged)** — the exact payload that "faulted main" completes cleanly on U0.
+- Plus historical: dense-original 69K ✓ (XT28 probe2) and bench 131K/262K ✓ (cache_prompt:false).
+- **No production risk. U0 is clean at every tested size.**
+
+### The arena fault (XT28 Bug A) is BROADER than recorded — addendum to the parked entry
+- U1 (`MOE_UNIFY_ARENA=1`) faults at **≥~5.2K tokens regardless of content**: salad 5.2K ✗, natural
+  prose 19.7K ✗, dense 69K ✗ (original Bug A). Fault at/before the first decode round (zero rounds
+  logged), constant VA 0x8585499ff000 — a garbage-pointer dereference (the VA lies outside every
+  GPUALLOC; all allocations live in the 0xffff800X_… space). `Gpu::buffer` does not zero-fill, so
+  uninitialized VRAM read as a pointer is the leading theory.
+- The earlier "cold-block promote/sparse corruption" framing is **too narrow**: the fault fires in
+  the SHALLOW regime (5.2K « deep threshold ~65K). Threshold ∈ (~1.8K untested-on-U1, 5.2K].
+- **Park status STRENGTHENED**: the arena topology breaks ordinary decode, not just a deep-form edge
+  case; the +41 %/+52 % capacity gain is real but the fix surface is larger than recorded. Gated
+  patches stay inert — verified main's `/proc/PID/environ` has no `MOE_UNIFY_ARENA`.
+
+### Harness lessons (also added to AGENTS.md)
+- The payload's `model` field determines swap routing; the response's `model` field cannot verify
+  it (the engine always reports its own name). Set the field deliberately per probe.
+- `/tmp` is tmpfs on the box — reboot wipes probe artifacts. Use `~/xt-probes/` (persistent).
+- `dmesg`/`journalctl -k` need root here; swap's `/logs/stream/<model-id>` (curl -sN +
+  `Accept: text/event-stream`) carries backend stderr — enough for GPUVM fault lines without sudo.
+- Box rebooted 20:49 (the 18:27 shutdown was clean/intentional per journal; user-initiated).
+
+### State after XT29
+- llama-swap.yaml: test entry present, in `llm` group, env = base (arena ON); main healthy.
+- Artifacts: `~/xt-probes/` (payloads, resp-*.json, bugb4-stream.log with the radv GPUVM lines).
+
+### XT29 v2 — decode expert pool over prefill scratch (`MOE_SCRATCH_POOL=1`): built, verified, perf-neutral, deep capacity +41 % (2026-12-10)
+- **Design (user's v2, adapted)**: no aliasing anywhere. The main pool keeps its full slot count
+  (`MoeCache::new` receives `kv_planes_bytes=0` under the gate); two relocations into the prefill
+  scratch (419.4 MiB @ PF_MAX_TOK=2048): (1) **expert extension** = leading window `[0, res_off)` —
+  the xn/partials working regions are idle between prefills (the vision tower already treats the
+  whole scratch as borrowable); (2) **deep-KV slot planes** (187 MiB) move to the scratch tail. The
+  residual region stays reserved (`draft()` reads `HSrc::Chunk` rows during decode). **Correction to
+  the v2 spec**: `res` is NOT at offset 0 — `plan()`'s `take()` order is xn, partials, res, …, so
+  "[residual head][extension][planes]" became "[extension][working regions incl. residual][planes
+  tail]". A build-time feasibility gate (`res_off + res_sz + planes_total <= scratch_bytes`)
+  degrades to the default geometry when it does not fit.
+- **Mechanism**: `MoeCache::attach()` (idempotent, ≥32 slots); `slot_dst()` two-case mapping
+  (pool / extension) used by both `ensure()` write sites (BAR pointers + DMA copies);
+  `invalidate_extra()` at `prefill_cells()` entry drops extension slots (host copies authoritative;
+  `filled` rewinds to the pool boundary) and forces `slot_top=[u32::MAX;2]` → the next `tier_before`
+  runs `slots_clear()` and maps refill via promote. Plane bases are reassigned at attach time +
+  `rerecord_all()` (plane addresses are baked into attention recordings). `set_kv_active` is a
+  no-op (planes=0) → **the shallow/deep tradeoff disappears**. Attach wired into `prefill_alloc()`
+  (load time) and the lazy `prefill_cells` site.
+- **Geometry (measured)**: pool 571 slots (927.9 MiB; today's U0 = 574 — run-to-run free-heap
+  jitter) **+ 74 extension slots (120.2 MiB) = 645 total, ring 2** (unchanged). U0 deep mode
+  shrinks to 458 ("KV slots active"); SP stays at **645 in both modes → +41 % deep capacity**. The
+  v2 estimate (~595 @ PF_MAX_TOK=1024) was conservative; the leading window is larger at 2048.
+- **Correctness (all green)**: sanity ✓; shallow ladder 2800/5700/10000/14000 chars — all pass,
+  text IDENTICAL to the stored U0 baselines (U1-arena failed at 519 tokens!); **deep run 79,162
+  prompt tokens** completes cleanly (no DEVICE_LOST/GPUVM/panic; no "KV slots active" line), hit
+  rate identical to U0-deep (89.9 %, 2869/322); **park/unpark cycle**: resume hits the prompt cache
+  (`cached_tokens: 79161`) with identical text; **token-identity gate: SP-deep ≡ SP-deep2 ≡ U0-deep**.
+- **Perf A/B (n=2 each, fresh load per variant, 79K-token deep payload)**: wall 29/30 s vs 30/30 s;
+  avg_round_ms 11.96/11.89 vs 11.81/12.52; misses 322 everywhere; DMA 73–84 ms → **tie within
+  noise** (<5 % rule). The per-chunk `slot_top` invalidation overhead is negligible. Misses do not
+  drop because this workload's expert working set fits U0's 458 deep slots — the gain is headroom
+  (more diverse/longer workloads, or KV_SLOTS 8192 as v2 envisages).
+- **Verdict**: the design works; correctness proven in both regimes including park/unpark;
+  perf-neutral today. Gate stays `MOE_SCRATCH_POOL=1` (inert by default). Patched files:
+  `moe_cache.rs`, `decode.rs`, `decode/build.rs`, `decode/prefill/run.rs` (backups
+  `*.bak-scratchpool`).
+- **Artifacts**: `~/xt-probes/{sp-stream.log,u0-stream.log,tt-{SP,U0}-*.json,p-deep.json}`; scripts
+  `.tmp-xt29-{gendeep,sp-smoke,sp-perf,sp-rounds,sp-cmp}.{py,sh}` (local mirror + `/tmp` copies).
+
+### XT29 v2 post-review fixes (2026-12-10, user code review)
+- **Finding 1 — prefill reads the slot planes** (`pf_attn` passes `slot_args()` whenever slots exist
+  and the form isn't shallow): already handled by the implemented design — invalidation sets
+  `slot_top=MAX`, so `tier_before` runs `slots_clear()` before the chunk runs; `pf_attn` then reads
+  an all-NONE map and cold blocks fall through to host (no `record_promote` exists in prefill, so
+  maps stay empty for the whole prefill). Reviewer verdict: "equivalent safety, zero cost" vs the
+  shallow-forcing proposal. Soft spot noted: the MTP group's clear rides its own `tier_before(MTP)`
+  (prefill with mtp, or draft entry) — implicit but covered; comment added at
+  `invalidate_scratch_caches`.
+- **Finding 2 — no invalidation in `reset()`**: implemented — `Decoder::reset()` (decode/step.rs:454)
+  now calls `invalidate_scratch_caches()` (visibility widened to `pub(in crate::decode)`), so a
+  direct vit-encode→step path (benches) cannot carry stale extension pointers after the tower
+  borrow.
+- **Finding 3 — feasibility/attach mismatch (real bug)**: `build.rs` set `scratch_planes_per/total`
+  unconditionally, so an infeasible run (gate on, layout doesn't fit) would still have
+  `attach_scratch_pool` move plane bases to a scratch tail overlapping `res`. **Fixed**: both fields
+  are now zero unless the gate is on AND feasible. Verified at the edge (PF_MAX_TOK=1024, scratch
+  232.3 MiB): `layout infeasible (res_off=73 MiB, res_sz=32 MiB, planes=187 MiB)` fires, planes stay
+  in the pool tail ("237 when KV shared"), the extension still attaches (+44 slots → 397 total), and
+  sanity + 14000 text are IDENTICAL to the ungated control.
+- **Finding 4 — `attach()` doesn't bump `n_slots_deep`**: correct in the feasible path (planes=0 ⇒
+  deep==max, `set_kv_active` no-ops); in the infeasible path `set_kv_active` shrinks to
+  `n_slots_deep`, which excludes the extension — "safe, just silently lossy" → documented in the
+  `attach()` doc comment.
+- **Alignment (review point 3)**: extension base = offset 0 of `pf.buf` (trivially a multiple of
+  `slot_bytes`; keeps the pool-base alignment class the raw per-expert strides rely on); plane bases
+  = `buf.addr + buf.size − total` with `total`/`per` 256-rounded from an aligned start ✓. No change
+  needed.
+- **PF_MAX_TOK=512 note**: cannot load with `--mmproj` — pre-existing `die()` in main.rs:158 when
+  the scratch (146 MiB) can't hold `--image-max-tokens 1024` (room for 640). Unrelated to the gate;
+  1024 is the smallest testable PF_MAX_TOK with mmproj.
+- **Feasible re-check after fixes**: +74 extension slots, 646 total, ring 2; sanity ✓; 14000
+  IDENTICAL to the U0 baseline ✓. All fixes stay behind `MOE_SCRATCH_POOL=1` (inert by default);
+  backups `*.bak-fixes`. Patched files now also include `decode/step.rs`.
+
+### XT30 candidate — keep prefill ring experts resident for decode (slot-layout ring copy) (2026-12-10, **to try**)
+
+- **Idea**: during chunked prefill of spilled layers, the ring DMA already streams whole layers
+  (256 experts ≈450 MiB) into the pool — but `reset_after_prefill()` then throws the cache away
+  (owners cleared, ptrs back to host), and decode re-DMAs the hot experts as misses. Copy the ring
+  **in decode slot layout** instead (expert `e` of ring slot `r` → pool slot `r·256+e`:
+  gate@+0, up@+up_off, down@+down_off; 768 copies of ~0.55 MiB instead of 3 bulk copies, same bytes,
+  same dma/comp semaphore overlap), give `ring_moe_w` `stride = slot_bytes` for all three matrices
+  (per-matrix stride fields already exist), and at `reset_after_prefill` **register** the ring
+  layers as ordinary cached slots (owner/slot_of/ptrs, `filled = 256·n_ring`, freq seeded nonzero)
+  instead of nuking them. `ensure()` needs zero changes — hits/eviction/DMA work from the first
+  decode step. Extension slots still invalidate at `prefill_cells` entry as in XT29; mid-prefill
+  chunks re-copy and re-register before any decode runs.
+- **Rejected variant**: registering ring-layout experts as pinned pseudo-slots without the layout
+  change — decode slot bytes physically overlap the ring region, so ~450–900 MiB would have to be
+  excluded from the slot space (≈369 effective slots at ring-1 vs XT29's 645). Capacity math kills it.
+- **Scope limits**: only the last `n_ring` spilled layers (deepest, e.g. 20/24) can stay resident;
+  layer 15's ring copy is overwritten by later layers. No extra VRAM; gate behind `MOE_RING_KEEP=1`
+  (or under `MOE_SCRATCH_POOL`), inert by default.
+- **Expected gain: small** — XT29's deep run had 322 misses / ~80 ms total DMA over 30 s; keeping
+  2 layers resident saves perhaps 30–40 ms spread over the first rounds plus smoother first-token
+  latency. Judge on miss-heavy payloads (salad / mixed-topic long), metrics = misses in first
+  rounds + hit rate + first-token latency, not reason/copy wall (expect noise there, cf. XT29 v2 tie).
+- **Files**: `crates/engine/src/moe_cache.rs` (`record_ring_copy`, `ring_moe_w`),
+  `crates/engine/src/decode/prefill/run.rs` (`reset_after_prefill` preserve path).
+
+### XT31 candidate — profile prefill routing, bulk-preload predicted decode experts at decode start (2026-12-10, **to try**)
+
+- **Idea**: `pf_moe`'s route kernel writes per-token expert IDs at `s.ids` ([t][8] u32) in the
+  family region for every layer during prefill — harvest them as a per-request expert-frequency
+  profile, then at decode start bulk-DMA the top-K experts per spilled layer into pool slots in
+  one (or few) DMA batches, instead of paying `ensure()` misses spread over the first rounds.
+  Mechanism: `fam` is reused per layer (only the last layer's IDs survive a chunk), so `pf_moe`
+  appends one recorded copy of `ids` for spilled layers into a BAR accumulator ([spilled][t·8] u32,
+  64 KiB/layer/chunk at 2048); the host folds it into `freq[spilled][256]` after each chunk (BAR is
+  mapped; `gpu.run` already waited) — ~4M increments over a 128K prefill, negligible. After the
+  last chunk: top-K per spilled layer by frequency → assign slots → one reusable DMA command
+  (copies grouped by layer×matrix) → BAR ptrs + owner/slot_of, freq seeded ∝ count so LRU treats
+  them as proven-hot (decay via the existing 4096-ensure halving). Progressive preload *during*
+  prefill does not fit (ring occupies pool slots 0–511-equivalent, scratch extension is live
+  working space); end-of-prefill is the point. Gate `MOE_PRELOAD=1`, inert by default.
+- **Synergy with XT30**: ring-keep covers the last 2 spilled layers fully (512 slots); profile
+  preload covers the *first* two (15, 19) with top-K into the remaining ~133 slots (59 pool + 74
+  XT29 extension at the measured geometry) — all four spilled layers warm at decode start, which
+  neither achieves alone. Without XT30: top-64×4 layers = 256 slots of 645.
+- **Expected gain: small on wall-clock, real on early-round latency.** `ensure()` already batches
+  ≤32 experts/layer/step; bulk preload saves submission/sync overhead and DMA latency exposed
+  inline during step recording, not bandwidth. XT29 deep run: 322 misses / ~80 ms DMA total;
+  preload costs ~20 ms upfront (top-64×4 ≈ 350 MiB) added to TTFT vs the same bytes paid lazily.
+  Judge on first-50-rounds misses, DMA ms, TTFT and hit rate on miss-heavy payloads (salad;
+  XT6's long128k+gen baseline: 845 misses / 207 ms DMA) — expect noise on reason/copy wall.
+- **Risks**: prefill→decode routing drift (same prompt/topic usually; XT10: 90–119 unique/layer on
+  the spilled set for technical prompts, top-64 ≥99% token coverage on early layers) — bounded by
+  LRU eviction of mispredicted slots. Freq table persists per session → reuse at park/unpark
+  resume instead of a cold-start storm; a global cross-request freq is a possible prior for
+  short prompts.
+- **Files**: `crates/engine/src/decode/prefill/moe.rs` (ids copy dispatch for spilled layers),
+  `crates/engine/src/decode/{prefill/run.rs,experts.rs}` (accumulator fold + preload at decode
+  start), `crates/engine/src/moe_cache.rs` (bulk-DMA preload entry point).
+
+#### Ordering among the remaining improvement candidates (2026-12-10)
+
+1. **Prefill profiler** — per-chunk/per-family timings (no prefill path in `bench.rs` yet);
+   prerequisite measurement for any prefill kernel work (XT4 suspects: `attn_sparse`,
+   `attn_prep`, GDN scan, host-KV PCIe reads at depth).
+2. **XT30 + XT29 window-2** — mechanical, already queued above (ring-keep; +~29 slots from the
+   unused middle between `res` end and the planes tail).
+3. **GEMM amortization probe for XT9** — bench existing GEMMs at M=1..32 rows (one afternoon,
+   no engine changes); gates the continuous-batching project.
+4. **Dynamic spill counters** — XT11 phase 1; miss-ID data already flowing via XT8.
+
+### XT32 — pin hot n-gram (PLE) rows on device (2026-12-10, **approved to try**)
+
+- **Decisions recorded 2026-12-10**: prompt-lookup drafting and the cross-request prefix cache
+  are **parked** (revisit only if chat TTFT or repetitive-workload decode becomes the bottleneck);
+  n-gram row pinning is **approved**.
+- **Problem**: the PLE n-gram table (11.5 GB, shard 2) stays host-resident (mmap) and is read by
+  row on the host for every token; an evicted row costs 0.4–1.0 ms/token (TODO L7,
+  `engine_worker.rs` lock thread; `weights.rs` keeps it in the page cache + mlock because warm
+  reads are ~0.02 ms). Under host-RAM pressure (desktop + parked sessions + tiered host KV
+  ~3.1 GiB at 262K) this is a per-token latency tax that device-side capacity planning ignores.
+- **Design**: profile n-gram row frequency on the host gather path (same counter machinery as
+  XT31's freq table); pin the top rows device-resident within a bounded budget (env knob,
+  start ~512 MiB–1 GiB, sized from the measured frequency curve — expect a steep head);
+  pinned rows gathered from the device buffer, the long tail stays host/BAR. Bonus: pinned rows
+  no longer need mlock/page-cache residency, freeing host RAM in exactly the pressure conditions
+  that cause evictions today.
+- **Measure**: tok/s and per-token host time under induced memory pressure (evicting table pages)
+  before/after; coverage = fraction of lookups hitting pinned rows (target ≥99% like the expert
+  top-64); VRAM cost vs pool slots traded (report slots lost). Gate `PLE_PIN_MIB=n`, 0 = off.
+- **Files**: `crates/engine/src/weights.rs` (table placement), `crates/server/src/engine_worker.rs`
+  (lock thread), host PLE gather in `crates/engine/src/decode/` (step/window row writes),
+  `crates/model/src/ple.rs` (row indices).
+
+### XT29 v2 window-B + C A/B (2026-12-10)
+- **Window B implemented** (same `MOE_SCRATCH_POOL=1` gate): second extension range
+  `[res_end, planes_start)` — the dead fam head. `attach()` now takes both ranges and floors
+  offsets to slot multiples; `slot_dst()` is three-case; `invalidate_extra()` needed no change
+  (range-agnostic: it rewrites host pointers only). Measured: **A 74 slots/120.2 MiB + B
+  29 slots/47.1 MiB = 676 total, ring 2**; 14000-char text IDENTICAL to the U0 baseline ✓.
+  (B-rejection confirmed: relocating fam (~190 MiB) to the pool tail would cost ring-2 — only
+  ~98 MiB is free there after the ring.)
+- **`MOE_TARGET_MIB` knob added** (engine_worker.rs + round_profile.rs mirror; default 900, inert):
+  feeds the existing `.max(slot_planes + 840)` floor. **Correction**: the effective serving value
+  today is **1027 MiB**, not 900 (slots≠0 at ctx 262144 → floor = 187+840). C's "+373" therefore
+  means base 1400; E's intent (+450) would mean base ~1477.
+- **C geometry verified** (`KV_HOT=32768` + `MOE_TARGET_MIB=1400` + SP): hot ring 32768 ✓, slots
+  stay 4096 ✓ (kv_slots is hot-independent), **pool 573→802 slots (931→1303 MiB, +229/+372 MiB —
+  the freed-ring conversion exactly as predicted)**, **spill set unchanged [15,19,20,24]** (the
+  target raise held the reserve; no layer-15 un-spill), **906 slots total**, ring still 2.
+- **C A/B on long250k** (249,979 prompt tokens, 512 decode, temp 0, fresh load per variant):
+
+  | metric | base (U0 serving) | C | Δ |
+  |---|---|---|---|
+  | wall | 126 s | 131 s | +4 % (prefill-dominated; decode ≈2.7 s both) |
+  | avg_round_ms | 13.19 | 12.69 | −3.8 % |
+  | misses / hit | 609 / 94.8 % | 569 / 95.1 % | −40 |
+  | DMA ms | 162.9 | 135.2 | −17 % |
+  | slots (deep) | 457/573 kv-shared | 906/906 | +98 % |
+  | text | — | IDENTICAL ✓ | |
+
+- **Interpretation**: C's wall cost is prefill-side — the deep regime starts at 32K instead of 65K,
+  so ~218K tokens tier through host KV traffic (the predicted cost). Decode improves: the doubled
+  pool cuts misses → −17 % DMA stall. Base fires "KV slots active -> shrinking to 457/573"; C never
+  shrinks (planes in scratch). **Mid-context regression zone**: 32–65K-token prompts are deep under
+  C but shallow under base — they would pay C's tiering cost where base does not.
+- **E not measured**: long250k is single-topic (llama.cpp docs) — E's zero-sum reshuffle only pays
+  on diverse/multi-topic sessions, which this workload cannot show. Needs a synthesized multi-domain
+  payload; deferred pending decision.
+- **Verdict**: C is wall-neutral-to-slightly-negative on very long single-topic prompts, positive on
+  decode stats and deep capacity (+98 %). Adoption is a serving-config decision (it changes the
+  regime threshold for every request); the knobs stay inert by default. Backups `*.bak-winB`.
+
+### XT29 v2 main switch to SP+A (2026-12-10)
+- **SPA-alone 250K run** (SP gate only, hot stays 65536) vs the recorded base: wall 116 s vs 126 s
+  (cross-session, within run-to-run variance — not claimed as a real gain), avg_round_ms 13.03 vs
+  13.19, **misses 569 vs 609**, **DMA 145.1 vs 162.9 ms (−11 %)**, slots **673/673** (no kv-shared
+  shrink), text IDENTICAL ✓. Two conclusions: (1) C's +4 % wall is the KV_HOT=32K regime shift
+  (host tiering from 32K), **not** SP per-chunk invalidation; (2) misses **saturate at ~569 by
+  673 slots** — C's extra 233 slots bought zero miss reduction on this workload.
+- **Decision**: main serving switched to **SP+A (`MOE_SCRATCH_POOL=1` only)** — the Pareto pick:
+  U0's regime thresholds, +103 slots in both modes, −11 % DMA at 250K, identical text. C stays
+  available as an env opt-in (`KV_HOT=32768` + `MOE_TARGET_MIB=1400`) if deep capacity ever matters
+  more than mid-context latency; E remains unmeasured (needs a diverse multi-topic payload).
+- **Switch mechanics**: yaml backup `~/llama-swap/llama-swap.yaml.bak-xt29sp`; main entry env gains
+  `- "MOE_SCRATCH_POOL=1"`; the test entry's stale `MOE_UNIFY_ARENA=1` trap removed (setenv adds
+  gates explicitly per probe). Fresh load verified: **pool 574 + 103 extension = 677 slots total,
+  ring 2**, spill [15,19,20,24], hot 65536, slots 4096, sanity OK first try, `/proc/<pid>/environ`
+  confirms the gate; :5806 serving, embed :5810 untouched.

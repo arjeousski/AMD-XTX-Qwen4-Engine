@@ -320,7 +320,11 @@ impl<'g> Decoder<'g> {
         }
         let ple_store = wscratch.alloc(STORE_BYTES)?.addr;
         // Leave enough VRAM for prefill_alloc + shortlist (+ DEVICE_KEEP) when sizing the MoE LRU cache.
-        let pf_head = if prefill::pf_max() > 1024 {
+        let pf_head = if crate::moe_cache::unify_arena() && crate::moe_cache::unify_alias() {
+            // XT28 experiment: the pool reclaims the prefill reservation (scratch is aliased out of
+            // the pool); keep only a margin for the draft shortlist + tower headroom.
+            128 << 20
+        } else if prefill::pf_max() > 1024 {
             520 << 20
         } else {
             460 << 20
@@ -331,10 +335,40 @@ impl<'g> Decoder<'g> {
             0
         };
         let kv_planes_total = 11 * kv_planes_per;
-        let moe_cache =
-            crate::moe_cache::MoeCache::new(gpu, w, &mut layers, pf_head, kv_planes_total)?;
+        // XT29: with the scratch-pool experiment on, the planes move to the prefill scratch tail and
+        // the pool keeps its full slot count (`kv_planes_bytes = 0`). Feasibility: extension window
+        // [0, res_off), residual region, and the planes at the tail must not overlap.
+        let scratch_pool = crate::moe_cache::scratch_pool() && {
+            let plan = Self::prefill_plan(ctx, prefill::pf_max());
+            let mut res_off = 0u64;
+            let mut res_sz = 0u64;
+            for (name, sz) in &plan.regions {
+                if name.contains("residual") {
+                    res_sz = *sz;
+                    break;
+                }
+                res_off += sz;
+            }
+            let ok = res_off + res_sz + kv_planes_total <= plan.bytes();
+            if !ok {
+                eprintln!(
+                    "MOE_SCRATCH_POOL: layout infeasible (res_off={res_off} res_sz={res_sz} planes={kv_planes_total} total={})",
+                    plan.bytes()
+                );
+            }
+            ok
+        };
+        let moe_cache = crate::moe_cache::MoeCache::new(
+            gpu,
+            w,
+            &mut layers,
+            pf_head,
+            if scratch_pool { 0 } else { kv_planes_total },
+        )?;
         if kv_planes_total > 0 {
-            if let Some(ref mc) = moe_cache {
+            if scratch_pool && moe_cache.is_some() {
+                // XT29: plane bases are assigned when the scratch is attached (prefill/run.rs).
+            } else if let Some(ref mc) = moe_cache {
                 let base = mc.kv_planes_base();
                 let mut idx = 0u64;
                 for l in &mut layers {
@@ -385,6 +419,10 @@ impl<'g> Decoder<'g> {
             slotbufs,
             // the maps are emptied by the first submission
             slot_top: [u32::MAX; 2],
+            // XT29: only when the gate is on AND the layout is feasible — an infeasible run keeps
+            // its planes in the pool tail, and attach must not move them into the scratch.
+            scratch_planes_per: if scratch_pool { kv_planes_per } else { 0 },
+            scratch_planes_total: if scratch_pool { kv_planes_total } else { 0 },
             step,
             scratch,
             states,
