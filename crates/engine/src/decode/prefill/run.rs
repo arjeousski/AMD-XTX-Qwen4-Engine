@@ -181,6 +181,8 @@ impl<'g> Decoder<'g> {
             pf.img.as_ref().unwrap().record_embed(&mut r, n, a.res);
             r.barrier();
         }
+        // XT42 (`MOE_SEM_FINE=1`): finer ring-copy gating — see 7900xt_todo.md.
+        let fine = std::env::var("MOE_SEM_FINE").is_ok_and(|x| x == "1");
         let mut sp_idx = 0usize;
         for (il, l) in self.layers.iter().enumerate().take(n_layers) {
             if il == 1 {
@@ -220,6 +222,13 @@ impl<'g> Decoder<'g> {
                         );
                     }
                     sp_idx += 1;
+                    if fine {
+                        // XT42: close right after the slot's last read (this moe) so its
+                        // signal frees the next copy into this ring slot one segment earlier.
+                        compute_chunks.push(r.finish()?);
+                        r = self.gpu.record(false)?;
+                        r.cat = gpu::DmaCat::Prefill; // XT39 ledger
+                    }
                 } else {
                     self.pf_moe(&mut r, pf, &l.moe, n);
                 }
@@ -239,6 +248,10 @@ impl<'g> Decoder<'g> {
         r.barrier_host();
         compute_chunks.push(r.finish()?);
 
+        assert!(
+            !fine || compute_chunks.len() == 2 * spilled.len() + 1,
+            "XT42 fine gating expects 2*S+1 compute chunks"
+        );
         let mut dma_chunks = Vec::with_capacity(spilled.len());
         for (k, &il) in spilled.iter().enumerate() {
             let mut dr = self.gpu.record(false)?;
@@ -257,7 +270,10 @@ impl<'g> Decoder<'g> {
             for k in 0..spilled.len() {
                 if k + 1 < spilled.len() {
                     let wait = if k + 1 >= n_ring {
-                        Some((comp_sem, (k + 1 - n_ring) as u64 + 2))
+                        // XT42 fine gating: the previous holder's moe chunk signals at
+                        // 2*prev+2; coarse mode keeps the whole-chunk signal (prev+2).
+                        let prev = (k + 1 - n_ring) as u64;
+                        Some((comp_sem, if fine { 2 * prev + 2 } else { prev + 2 }))
                     } else {
                         None
                     };
@@ -268,15 +284,33 @@ impl<'g> Decoder<'g> {
                         Some((dma_sem, (k + 2) as u64)),
                     )?;
                 }
-                self.gpu.submit_async(
-                    &compute_chunks[k + 1],
-                    false,
-                    Some((dma_sem, (k + 1) as u64)),
-                    Some((comp_sem, (k + 2) as u64)),
-                )?;
+                if fine {
+                    // XT42: spill k's moe is its own chunk (index 1+2k), gated on its
+                    // copy; the following segment needs no ring wait.
+                    self.gpu.submit_async(
+                        &compute_chunks[1 + 2 * k],
+                        false,
+                        Some((dma_sem, (k + 1) as u64)),
+                        Some((comp_sem, (2 * k + 2) as u64)),
+                    )?;
+                    self.gpu.submit_async(
+                        &compute_chunks[2 + 2 * k],
+                        false,
+                        None,
+                        Some((comp_sem, (2 * k + 3) as u64)),
+                    )?;
+                } else {
+                    self.gpu.submit_async(
+                        &compute_chunks[k + 1],
+                        false,
+                        Some((dma_sem, (k + 1) as u64)),
+                        Some((comp_sem, (k + 2) as u64)),
+                    )?;
+                }
             }
+            let final_comp = if fine { 2 * spilled.len() + 1 } else { spilled.len() + 1 };
             self.gpu
-                .wait_semaphore(comp_sem, (spilled.len() + 1) as u64)
+                .wait_semaphore(comp_sem, final_comp as u64)
         })();
         if res.is_err() {
             self.gpu.wait_idle();
