@@ -44,6 +44,7 @@ High-level log of every XT probe; detail and method notes live in the entries be
 - **XT38** upstream merge `fdb3d1f` + `92cf572` (2026-12-11): cold K/V staging per chunk, one-pass top-k to 131K, checkpoints+draft index kept for rewritten turns, session timings (`timings` response field), agent-session replayer, GPU fault guard (`Buffer::check`/`check_addr` on every recorded copy), DFlash2 research (not used). 7 textual conflicts resolved keeping both sides; one **semantic gap** — upstream's new `pf_attn` 8th arg (`ia = il/4`) missing at our XT30 `run_prefill_ring` call site, caught by the build. Merged as `06fece2`, build green. Smoke: p-deep (79K cold) text IDENTICAL, per-layer stats exactly the RK2 baseline (misses 167, DMA 37.85 ms), no fault-guard assertions; pool grew 569→580 slots (**683 total**, ring 2); prefill 2,769 tok/s (~28.6 s) vs ~33–34 s baseline → wall +~15 % at 79K (their claim: +28–30 % at cold 250K — not re-verified here). See XT38.
 - **XT39** per-subsystem DMA ledger (2026-12-11): always-on `gpu/src/dma.rs` accounting splits host↔device copies into kv/prefill/moe/other (PCIe-only filter in `copy()`; `copy_raw` unconditional); engine_worker prints a per-request `dma ledger:` line. First numbers (SP+RK, ctx 262144): sanity moe 354.2 MiB == old stat exactly (validation); **p-deep 79K: moe 66.8 GiB vs the old 271 MiB stat — ring-ahead re-streams each spill layer's full 256-expert set per chunk (~250× the ensure-only metric)**; kv 900 MiB (host overflow); prefill 0 (all intra-card); p-250k: moe 200.6 GiB, kv 2.9 GiB. See XT39.
 - **Level-matrix baseline** (`bench/bench_levels.py`, 2026-12-11): first full `ten`-profile run at the flagged XT39 build (control = SP+RK serving config, ctx 262144, 2 interleaved sessions, cold+warm × 5 workloads, 42 records; results `bench/results/levels-ten-20261211-084217.{md,jsonl}`, untracked). Cross-session drift ≤0.3 % (long250k cold prefill 2135..2142) — the respawn/interleave/warmup-discard method tames the ±5–8 % band from XT38. Ledger buckets cross-validate the XT39 probe (p-250k: moe 205,166 vs 205,418 MiB; kv 2,852 vs 2,857). Shallow regime (long40k): cold 2,705 prefill / 221.8 decode, warm decode 231.7 = fastest in matrix; ring re-streaming still moves 35.6 GiB there. See the baseline section.
+- **XT40** ring re-stream skip (2026-12-11): **rejected — structurally blocked**. Code-verified: the `n_ring=2` ping-pong with 4 spill layers forces all 4 full-set copies every chunk (buf0 cycles L15→L20; the next chunk needs L15 first) — nothing is skippable as “already resident.” `n_ring=4` would fix it (~97% cut) but needs a 1.71 GiB pool vs ~1.1 GiB available (even C geometry falls short). Re-stream thread **fully closed** 2026-12-11 (XT41 dismissed; overlap efficiency measured sufficient — accept the cost, see the XT40 follow-up). See XT40.
 
 ## Open
 
@@ -706,8 +707,14 @@ promote/sparse path (needs another engine-down window).
    no engine changes); gates the continuous-batching project.
 4. **Dynamic spill counters** — XT11 phase 1; miss-ID data already flowing via XT8.
 
-### XT32 — pin hot n-gram (PLE) rows on device (2026-12-10, **approved to try**)
+### XT32 — pin hot n-gram (PLE) rows on device (2026-12-10 approved; 2026-12-11 **parked**)
 
+- **PARKED 2026-12-11** (user decision): the mlock regression fix restored `LimitMEMLOCK=infinity`
+  (see ops note at the end) — the table is kernel-locked and the eviction tax cannot occur, so the
+  premise is gone. Step-1 profiler patcher written locally (`.tmp-xt32-prof.py`), **not applied**.
+  Revisit only if host-RAM pressure scenarios return, mlock becomes unavailable, or the
+  host-RAM-freeing bonus matters; the XT35 async items' cold-PLE-page synergy notes remain valid
+  context if it ever resumes.
 - **Decisions recorded 2026-12-10**: prompt-lookup drafting and the cross-request prefix cache
   are **parked** (revisit only if chat TTFT or repetitive-workload decode becomes the bottleneck);
   n-gram row pinning is **approved**.
@@ -1254,6 +1261,8 @@ substantially; needs care with the `k % n_ring` rotation and RK registration sem
 
 ### XT41 — BAR-window expert tier / ring-copy staging (2026-12-11, **candidate**)
 
+> **Status 2026-12-11: dismissed by user ('bar is also moot')** — not built, no number claimed. The stranded-window premise this candidate rested on is refuted by Correction 2 (BAR0 = 32 GiB, amdgpu visible == total VRAM, one merged device-local heap — full aperture effectively in effect; there is no stranded window). Under a unified heap, BAR staging buffers compete byte-for-byte with pool slots and hit the same on-card residency wall as XT40's `n_ring=4`. See the reconciliation note at the end of the XT40 section. Fragment disposition (user, 2026-12-11): the one surviving piece is the bookkeeping note — XT39's ledger filters out BAR-sourced copies, which would matter only if something host-visible ever became a copy source; a one-line ledger tweak whenever needed, **not a project**.
+
 - **Observation**: without Resizable BAR this machine exposes two VRAM heaps
   (`crates/gpu/src/lib.rs` Heap docs): the GPU-only Device heap (pool/KV/scratch) and a
   **1 GiB host-visible BAR window**. Device-heap allocations cannot be placed in the
@@ -1338,3 +1347,145 @@ this baseline record). No code changes from this run; main serving back on the f
   ReBAR's remaining value would be letting the Device pool allocate anywhere in
   VRAM (~+400 slots at current target if `MOE_TARGET_MIB` were raised; pool is
   target-capped regardless).
+
+### Ops note — n-gram mlock regression and systemd handoff (2026-12-11, **resolved**)
+
+**Finding.** During XT32 recon the probe logs showed the n-gram table lock state flip between
+rounds: merge-round (~01:00) "locked in RAM after 1.3 s", today's test-entry probe (~08:40)
+"not locked (Cannot allocate memory, os error 12)". The live backend's `/proc/<pid>/limits`
+showed **Max locked memory = 8 MiB** — the 11.5 GB table was page-cache-resident and evictable
+(the 0.4–1.0 ms/token eviction tax of TODO L7 was a live condition).
+
+**Cause.** The box rebooted ~07:27; `llama-server.service` (enabled, unit has
+`LimitMEMLOCK=infinity` since Sep 20) auto-started but exited **cleanly** at 07:44 —
+`Restart=on-failure` does not re-fire on status 0. A manual llama-swap was then started at
+08:06 from an SSH session (.161), inheriting the shell default 8 MiB memlock (hard limit 8 MiB;
+no limits.conf memlock entry; unprivileged raise impossible).
+
+**Fix (user-run, 09:05).** Graceful unload of main → kill manual swap + embed child →
+`sudo systemctl start llama-server.service`. Verified: service active (main PID 14409), warm
+reload OK, **"n-gram table locked in RAM after 3.9 s"**, backend limit **unlimited**.
+
+**Consequences.** (1) If serving ever needs a manual swap restart, remember the memlock
+handoff — a shell-started swap silently loses mlock. (2) **XT32 urgency drops**: its premise was
+eviction under host-RAM pressure; with infinity memlock the table is kernel-locked and the tax
+cannot occur. XT32 step 1 (row-frequency profiler, patcher written, NOT applied) remains useful
+only for the host-RAM-freeing bonus / pressure-resilience scenarios — decide keep vs park.
+(3) Why the service exited cleanly at 07:44 is unexplained (no journal access without sudo);
+if it recurs, investigate before assuming reboot artifacts.
+
+- **Correction 2 (2026-12-11, later still) — the "1 GiB window / stranded capacity"
+  premise does not hold on this box today.** Verified: PCI BAR0 resource is
+  0x800000000 (32 GiB); amdgpu `mem_info_vis_vram_total` == `mem_info_vram_total`
+  (21,458,059,264 B — visible VRAM is the *full* VRAM); `vulkaninfo` shows a single
+  19.98 GiB DEVICE_LOCAL heap (no split visible/invisible heaps), and the engine's
+  memory report shows identical free (72 MiB) for Device and BAR because they are
+  the same heap. So the Heap::Bar doc ("1 GiB BAR, no Resizable BAR") and the
+  Dec 6 budget interpretation are **stale** — effectively ReBAR/full-aperture is
+  already in effect. Consequences: (a) there is no stranded 650 MiB — BAR-tier
+  experts would compete byte-for-byte with the pool, making XT41 strictly worse
+  than just enlarging the pool (BAR→Device copy speed is real, XT7 569 GB/s, but
+  it buys nothing over pool residency); (b) XT41 is therefore **moot as written**
+  on this machine — its only surviving fragment is the ledger blind-spot note
+  (BAR-sourced copies filtered from XT39 counts), relevant if anything host-visible
+  ever becomes a copy source; (c) code comments in `gpu/src/lib.rs` (Heap::Bar)
+  and `memory.rs` (budget correction rationale) should be updated when next touched.
+  The budget correction itself is harmless (inert when heap indices coincide).
+
+### XT40 — skip already-resident experts in the ring re-stream (2026-12-11, **rejected — structurally blocked**)
+
+**Idea** (from the XT39 finding): ring-ahead re-streams each spill layer's full 256-expert set per
+chunk (~250× the decode ensure metric; 66 GiB @79K, 200 GiB @250K). If the experts are already
+resident in the ring buffers, skip the copy.
+
+**Code-verified blocker.** `run_prefill_ring` runs once per prefill plan (chunk) — caller
+`run.rs:413`, comment "rec_s then covers the whole chunk" — and each call re-records all 4
+spill-layer copies (`record_ring_copy` × 4 into `dma_chunks`). With `n_ring = 2` (hard cap in
+`prefill_ring_info`: "borrowing `self.pool` as a 1- or 2-slot prefill ring"), the 4 layers
+ping-pong through 2 buffers: within one pass buf0 cycles L15→L20 and buf1 cycles L19→L24,
+fenced by semaphores (`dma_chunks[k+1]` waits on `comp_sem(k+1−n_ring+2)` = the compute chunk
+that read that buffer). At pass end buf0 holds L20 and buf1 holds L24 — but the next chunk needs
+L15 in buf0 first. **All 4 full-set copies are mandatory per chunk; nothing is skippable.** The
+re-stream is a consequence of the ring geometry, not accidental redundancy. The ledger arithmetic
+confirms: 39 chunks × 4 × 768 ≈ 120K calls (observed 123K); ~428 MiB/layer/chunk (observed
+65 GiB total).
+
+**Why `n_ring=4` would fix it.** Ring buffers hold static weights; with one buffer per spill layer
+every copy after chunk 0 becomes skippable (~97% cut of prefill MoE DMA). But 4 × 428 MiB =
+1.71 GiB of usable pool vs ~1.1 GiB today (680 slots incl. ~168 decode-cache slots). Even the C
+geometry (KV_HOT=32768 + MOE_TARGET_MIB=1400) reaches only ~906–931 slots ≈ 1.5 GiB — short of
+1,024 ring slots plus a decode working set; shrinking the decode cache gives back the RK miss win
+(−48%). `n_ring=3` (768 slots) fits only under C geometry and saves at most 2 of 4 layers
+(~50%) — marginal, complex, sacrifice-laden.
+
+**Considered-and-rejected variant.** Selective per-chunk copying (only routed experts) would need
+a routing pre-pass plus decode-style indirect weight addressing in `pf_moe` (today it reads the
+fixed ring_w layout); with top-8 × 2048-token chunks the unique-expert coverage is high enough
+that savings cap at ≤20% — not worth the redesign versus XT41's clean bandwidth win.
+
+**Verdict.** XT40 parked as designed; **no code written**. **Update 2026-12-11**: XT41 (BAR-window
+staging) was also dismissed by the user — its stranded-window premise is refuted by Correction 2
+(BAR0 = 32 GiB, one merged device-local heap); under a unified heap staging buffers compete
+byte-for-byte with pool slots and hit the same on-card residency wall as `n_ring=4` (~400 slots for
+1.5 layers — see the reconciliation note below). **The ring re-stream optimization thread is
+closed**; the remaining honest levers (overlap efficiency, `n_ring=3` under C-geometry sacrifices,
+or accepting the cost) are recorded in that note.
+
+- **Reconciliation note (2026-12-11, parallel session)**: XT40's verdict above
+  ("the realistic lever remains XT41, prerequisite: check the BIOS Resizable BAR
+  toggle") was written without the measurements in Correction 2 above. That check
+  is already answered: BAR0 is 32 GiB, amdgpu visible == total VRAM, one merged
+  19.98 GiB device-local heap — ReBAR/full-aperture is effectively in effect today,
+  so there is no stranded window for XT41 to exploit. Under the unified heap, BAR
+  staging buffers compete byte-for-byte with pool slots, so BAR staging hits the
+  **same 1.71 GiB on-card residency wall** as `n_ring=4` (staging 1.5 layers costs
+  ~400 pool slots, on the steep part of the XT6 miss curve). XT41-as-written is
+  therefore moot on this machine (see Correction 2); what survives is only its
+  ledger blind-spot fragment. Remaining honest levers for the re-stream: overlap
+  efficiency (2.4 GB/s sustained vs 8.4 GB/s ceiling — prefill profiler), `n_ring=3`
+  under C-geometry sacrifices (~50%, marginal per XT40), or accepting the cost.
+  Digest bullet for XT40 should be read with this note.
+
+### XT40 follow-up — overlap efficiency: measured, **accept the cost** (2026-12-11)
+
+The last open lever on the re-stream ("overlap efficiency: 2.4 GB/s sustained vs 8.4 ceiling") was
+measured with existing tools — no engine build needed. Artifacts: `~/xt-probes/xt40-trace.log`
+(334 pf_trace lines), `xt40-deep.out`, `xt40-p250k.out`, `xt40-run.log`.
+
+**Method.** `PF_TRACE=1` added to the test entry env only (yaml backup `.bak-xt40trace`, restored
+after; main entry verified untouched); main serving unloaded for the probe window, reloaded and
+verified afterwards. SSE capture of the test model's stderr; cold runs of p-deep (79,162 tok) and
+p-250k (249,978 tok). Captured: 163 chunk / 166 ckpt / 5 flip lines.
+
+**Trace findings.**
+- In the ring path `submit`/`wait` are structurally 0: `run_prefill_ring` records, submits and
+  performs the final `wait_semaphore` internally, so the caller's HostClock delta sees nothing —
+  `rec` carries the whole chunk monolith (≈ wall). A future decomposition would need a gated
+  dma_sem observation (~15 lines); not built because the question closed without it.
+- No host-side bubbles: inter-chunk `gap` mean 0.1 ms (deep) / 1.0 ms (250k), max 1.9 ms.
+- wall/chunk grows with depth while DMA/chunk is constant: deep mean 739.6 ms (sum 28.85 s) →
+  250k mean 961.6 ms (sum 117.31 s; within-run min 629 → max 1,400). Attention compute is the
+  growing critical-path term.
+- Implied bytes/wall: deep 39 × 1,712 MiB / 28.85 s = **2,315 MiB/s** — exactly the XT39
+  "sustained ~2.4 GB/s", confirming that figure was a bytes/wall artifact, not a measured rate.
+- KV tiering negligible: `tier` sums 197 ms (deep) / 513 ms (250k) ≤ 0.7% of wall; mirror cells
+  155K/496K (~0.3–1 GiB) vs MoE 65/200 GiB; forms: shallow ×30 then ring (both runs).
+
+**Rate cross-reference (XT7 `dma_probe`, committed results).** Host→Device at ring-copy
+granularity: 512 KiB copies 8.05–8.20 GB/s, 1 MiB 8.21–8.23 — vs bulk 32 MiB 8.41–8.50
+(ceiling). Coalescing sim: 6 MiB in 8×768 KiB = 8.28 vs single-copy 8.46–8.50 → **≤3%
+coalescing win**. The `once()` per-call overhead table (0.25 MiB → 4.8 GB/s) does not apply:
+ring copies are batched through Recorder / submit_async command buffers.
+
+**Pipeline timeline estimate (deep chunk, wall ~0.74 s).** dma[0]/dma[1] ungated → both land by
+~0.11 s at ~7.7 GB/s; comp[0] (layers 0–14) needs no ring data; gated copies (dma[2] after
+comp[1], dma[3] after comp[2]) ride inside compute; residual host-observable stall ≤ ~0.05 s/chunk
+(≤7%). Cross-checks: deep wall/chunk 0.74 s ⇒ 2,768 tok/s ≈ levels long40k/long80k
+(2,704–2,706); 250k 0.96 s ⇒ 2,139 tok/s = baseline ✓.
+
+**Verdict: accept the cost.** Copies already run at ~ceiling rate at their granularity, the
+semaphore pipeline hides them by design, and host-side gaps are negligible. The theoretical
+perfect-overlap bound (≤0.22 s/chunk ≤ ~30% deep / ~23% 250k) is not reachable because DMA is
+not serialized — current exposure is single-digit percent. **The ring re-stream thread is fully
+closed: geometry (XT40), staging (XT41) and overlap are all measured or proven dead ends. No
+further prefill DMA work is justified.**
