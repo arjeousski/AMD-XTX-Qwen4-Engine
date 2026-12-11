@@ -277,6 +277,15 @@ pub struct Decoder<'g> {
     slots: Vec<Slot>,
     /// Released slot memory, reused by the next checkpoint.
     slot_free: Vec<Buffer>,
+    /// XT52 (`CKPT_ASYNC=1`): device staging buffer that checkpoint drains copy from; `None` = sync drains.
+    ckpt_staging: Option<Buffer>,
+    /// XT52: timeline semaphore signaled when a staged drain has landed in its host slot.
+    ckpt_sem: Option<gpu::vk::Semaphore>,
+    /// XT52: signal value of the last submitted drain (0 = none outstanding).
+    ckpt_drain_val: u64,
+    /// XT52: the in-flight drain's command buffer, held until its signal lands. `Commands::drop`
+    /// frees the cb back to the pool; freeing one while the GPU still reads it corrupts execution.
+    ckpt_cmds: Option<Commands<'g>>,
     /// Chunked prefill ([`Decoder::prefill`]): kernels and scratch, allocated on first use.
     pf: Option<Box<prefill::Prefill>>,
     /// (tokens, h_nextn buffer) of the last prefill chunk.

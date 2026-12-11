@@ -14,6 +14,8 @@ pub(super) struct Slot {
     h_src: HSrc,
     mtp_pos: u32,
     pub(super) buf: Buffer,
+    /// XT52: timeline signal value of an in-flight staged drain into `buf` (0 = landed or sync).
+    drain_val: u64,
 }
 
 /// A sequence moved out of the decoder ([`Decoder::park`]). Give it back to [`Decoder::unpark`] or
@@ -156,22 +158,74 @@ impl<'g> Decoder<'g> {
             }
         };
         let parts = self.ckpt_parts();
-        let r = self.gpu.once(|r| {
-            let mut o = 0;
-            for (b, off, n) in &parts {
-                r.copy(b, *off, &buf, o, *n);
-                o += n;
+        // XT52 (`CKPT_ASYNC=1`): snapshot the parts into device staging (sync, ~0.2 ms), then drain
+        // staging -> host on the DMA queue without blocking the compute queue; `drain_val` fences the
+        // restores and any reuse of `buf`. Without staging: one sync D2H copy, as before.
+        let mut drain_val = 0;
+        if let (Some(stg), Some(sem)) = (self.ckpt_staging.as_ref(), self.ckpt_sem) {
+            // the previous drain must land before staging is overwritten; a wait on an already
+            // signaled timeline value returns at once, so this is free in steady state
+            if self.ckpt_drain_val > 0 {
+                // This wait proves the previous drain landed, so its command buffer may be
+                // released; the `ckpt_cmds` assignment below does that (freeing an in-flight cb
+                // is what corrupted execution and faulted the card in the first XT52 attempt).
+                self.gpu.wait_semaphore(sem, self.ckpt_drain_val)?;
             }
-        });
-        if let Err(e) = r {
-            self.slot_free.push(buf);
-            return Err(e);
+            let snap = self.gpu.once(|r| {
+                let mut o = 0;
+                for (b, off, n) in &parts {
+                    r.copy(b, *off, stg, o, *n);
+                    o += n;
+                }
+            });
+            if let Err(e) = snap {
+                self.slot_free.push(buf);
+                return Err(e);
+            }
+            let n: u64 = parts.iter().map(|p| p.2).sum();
+            let cmds = self.gpu.record(false).and_then(|mut dr| {
+                dr.copy(stg, 0, &buf, 0, n);
+                dr.finish()
+            });
+            match cmds {
+                Ok(cmds) => {
+                    self.ckpt_drain_val += 1;
+                    drain_val = self.ckpt_drain_val;
+                    if let Err(e) = self
+                        .gpu
+                        .submit_async(&cmds, true, None, Some((sem, drain_val)))
+                    {
+                        self.slot_free.push(buf);
+                        return Err(e);
+                    }
+                    // hold the cb until the next fence proves this drain landed; the assignment
+                    // drops the previous (already-landed) one back to the pool safely
+                    self.ckpt_cmds = Some(cmds);
+                }
+                Err(e) => {
+                    self.slot_free.push(buf);
+                    return Err(e);
+                }
+            }
+        } else {
+            let r = self.gpu.once(|r| {
+                let mut o = 0;
+                for (b, off, n) in &parts {
+                    r.copy(b, *off, &buf, o, *n);
+                    o += n;
+                }
+            });
+            if let Err(e) = r {
+                self.slot_free.push(buf);
+                return Err(e);
+            }
         }
         let s = Slot {
             len,
             h_src: self.h_src,
             mtp_pos: self.mtp_pos,
             buf,
+            drain_val,
         };
         let at = self.slots.partition_point(|x| x.len < len);
         self.slots.insert(at, s);
@@ -217,6 +271,13 @@ impl<'g> Decoder<'g> {
             .iter()
             .find(|s| s.len == len)
             .expect("no checkpoint at this length");
+        // XT52: a staged drain may still be in flight into this slot; the timeline wait returns at
+        // once once it has landed.
+        if s.drain_val > 0
+            && let Some(sem) = self.ckpt_sem
+        {
+            self.gpu.wait_semaphore(sem, s.drain_val)?;
+        }
         Self::restore_slot(self.gpu, &self.ckpt_parts(), s)?;
         self.commit = 0;
         self.awaiting = 0;
@@ -235,6 +296,12 @@ impl<'g> Decoder<'g> {
             .iter()
             .find(|s| s.len == len)
             .expect("no checkpoint at this length");
+        // XT52: fence an in-flight staged drain into the parked slot before anything reads it.
+        if s.drain_val > 0
+            && let Some(sem) = self.ckpt_sem
+        {
+            self.gpu.wait_semaphore(sem, s.drain_val)?;
+        }
         if p.handed {
             // the cells went with the parked sequence: the prefix that is kept is copied back
             // (the ring holds the cells it held)

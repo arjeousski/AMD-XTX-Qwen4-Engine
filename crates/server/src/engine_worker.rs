@@ -309,10 +309,16 @@ fn serve(
         let mut cold = Session::default();
         let t_req = std::time::Instant::now();
         let (mut cold_parked, mut cold_park_s) = (false, 0.0);
+        // XT52 Route A (`CKPT_EVERY`): prompt-checkpoint interval override for measurement. The cold
+        // branch below stays at 0: cold requests take no resumable checkpoints.
+        let ckpt_every_env = std::env::var("CKPT_EVERY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(spec::Config::CKPT_EVERY);
         let (session, ckpt_every, ckpt_gen, park) = if req.cache_prompt {
             (
                 &mut sess,
-                spec::Config::CKPT_EVERY,
+                ckpt_every_env,
                 spec::Config::CKPT_GEN,
                 spec::Config::PARK,
             )

@@ -371,6 +371,30 @@ impl<'g> Decoder<'g> {
                 }
                 ok
             };
+        // XT52 (`CKPT_ASYNC=1`): device staging for async checkpoint drains, allocated BEFORE the pool
+        // so the pool honestly shrinks by its size (~66 MiB at serving geometry). Size = the
+        // ckpt_parts() total: GDN states + PLE conv window + final residual + one ring part per cache.
+        let mut ckpt_staging: Option<Buffer> = None;
+        let mut ckpt_sem: Option<gpu::vk::Semaphore> = None;
+        if std::env::var("CKPT_ASYNC").is_ok_and(|v| v == "1") {
+            let n: u64 =
+                states.buffer.size + WIN_BYTES + 8192 * 4 + caches.len() as u64 * (8 * 128 * 2);
+            match gpu
+                .buffer(Heap::Device, n)
+                .and_then(|b| gpu.timeline_semaphore(0).map(|s| (b, s)))
+            {
+                Ok((b, s)) => {
+                    eprintln!(
+                        "CKPT_ASYNC: device staging {:.1} MiB @ {:#x} allocated before pool sizing",
+                        n as f64 / (1 << 20) as f64,
+                        b.addr
+                    );
+                    ckpt_staging = Some(b);
+                    ckpt_sem = Some(s);
+                }
+                Err(e) => eprintln!("CKPT_ASYNC: staging alloc failed ({e}); sync drains"),
+            }
+        }
         let moe_cache = crate::moe_cache::MoeCache::new(
             gpu,
             w,
@@ -470,6 +494,10 @@ impl<'g> Decoder<'g> {
             short: None,
             slots: Vec::new(),
             slot_free: Vec::new(),
+            ckpt_staging,
+            ckpt_sem,
+            ckpt_drain_val: 0,
+            ckpt_cmds: None,
             pf: None,
             pf_last: (0, 0),
             moe_cache,
