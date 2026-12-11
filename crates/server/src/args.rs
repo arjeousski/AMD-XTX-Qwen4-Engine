@@ -7,9 +7,10 @@ amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an O
   amd-engine-server [--model FILE] [--host 127.0.0.1] [--port 8090] [--ctx 131072]
       [--device INDEX|NAME] [--list-devices]
       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
-      [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
+      [--preload] [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|K | --no-suffix] [--shortlist 40960] [--prefill f16|dense|split]
-      [--round-log FILE]
+      [--round-log FILE] [--alias NAME] [--temp N] [--top-p N] [--top-k N] [--presence-penalty N]
+      [--reasoning-budget N] [--no-tools-note]
 
 Model and endpoint
   --model FILE         first shard of the model (…-00001-of-00002.gguf; the second lies beside it).
@@ -27,7 +28,18 @@ Model and endpoint
   --image-min-tokens N, --image-max-tokens N
                        tokens per image, 8 to 4096 (1024 both)
   --vision-reserve MIB VRAM to keep free when the projector's weights go on the card (256)
+  --preload            load the model into VRAM at start instead of with the first chat request
   --idle-unload SEC    free the card after SEC seconds without a request
+  --alias NAME         the model name in responses (amd-engine)
+
+Sampling defaults, for requests that leave the field out (else the model card's values)
+  --temp N, --top-p N, --top-k N, --presence-penalty N
+
+Requests (both off by default)
+  --reasoning-budget N thinking budget of a request without \"thinking_budget_tokens\": N tokens, and at
+                       most three quarters of its max_tokens, so that an answer has room
+  --no-tools-note      a request without tools and without a system message gets one that says it has
+                       no tools (else the model now and then makes up tool calls as text)
 
 Generation (the defaults are the measured configuration)
   --kv q8|f16          format of the K/V cache (q8 above a context of 65536, f16 at 65536)
@@ -49,11 +61,12 @@ Environment
   PF_MAX_TOK           prompt tokens per prefill chunk, a multiple of 64 up to 2048 (1024);
                        2048 is faster on a long prompt and needs more VRAM
 
-The model is opened at start and loaded into VRAM by the first chat request.
+The model is opened at start and loaded into VRAM by the first chat request (--preload: at start).
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 18] = [
+const VALUES: [&str; 24] = [
+    "--reasoning-budget",
     "--model",
     "--host",
     "--port",
@@ -72,11 +85,18 @@ const VALUES: [&str; 18] = [
     "--image-max-tokens",
     "--vision-reserve",
     "--device",
+    "--alias",
+    "--temp",
+    "--top-p",
+    "--top-k",
+    "--presence-penalty",
 ];
 /// Options without one.
-const FLAGS: [&str; 4] = [
+const FLAGS: [&str; 6] = [
+    "--no-tools-note",
     "--no-margins",
     "--no-suffix",
+    "--preload",
     "--no-call-margins",
     "--list-devices",
 ];

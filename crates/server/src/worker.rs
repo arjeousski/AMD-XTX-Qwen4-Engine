@@ -62,6 +62,9 @@ pub struct GenRequest {
     pub sampling: Sampling,
     /// `None`: a different stream every request.
     pub seed: Option<u32>,
+    /// `thinking_budget_tokens`: at most this many tokens inside the think block, which the prompt
+    /// leaves open; `None` = unlimited.
+    pub think_budget: Option<crate::budget::Budget>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -69,6 +72,9 @@ pub struct GenStats {
     /// Prompt tokens decoded for this request / taken from state the decoder still held.
     pub prompt_n: usize,
     pub cache_n: usize,
+    /// Prompt tokens shared with the best sequence the engine held, live or parked (TODO TT2):
+    /// `prefix_n - cache_n` were decoded again for want of a checkpoint.
+    pub prefix_n: usize,
     pub prompt_s: f64,
     pub predicted_n: usize,
     pub predicted_s: f64,

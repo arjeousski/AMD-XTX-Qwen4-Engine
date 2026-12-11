@@ -5,88 +5,24 @@
 //! After a GPU error the thread unloads and refuses every later request: a lost device usually means
 //! an amdgpu reset, and the workload must not be repeated blindly from a desktop session.
 
-use crate::tower::{self, Tower, VisionOptions};
+use crate::rounds::write_rounds;
+use crate::tower::{self, Tower};
 use crate::worker::{Failure, GenStats, Job, SessionTimes};
 use engine::decode::Decoder;
 use engine::sample::{Mt19937, SampleParams};
 use engine::spec::{self, Session};
 use gpu::Gpu;
+use request::{gen_stats, session_for};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-pub struct Options {
-    /// 65536, 131072 or 262144 (tiered K/V cache).
-    pub ctx: u32,
-    /// Q8_0 K/V cells (the serving format at 131072) instead of F16.
-    pub kv_q8: bool,
-    /// MTP drafts per round (0 = no speculation) and the margin gate of the second draft.
-    pub depth: spec::Depth,
-    /// Suffix drafts (TODO C3 / C4); `None` = off.
-    pub suffix: Option<spec::suffix::SuffixPolicy>,
-    /// Static draft-head shortlist size (0 = full head) on top of a ring of 8,192 recent tokens.
-    pub shortlist: usize,
-    /// Free the card after this long without a request (`None` = keep the model loaded).
-    pub idle: Option<Duration>,
-    /// Bytes that must stay free in each heap on top of the weights when loading.
-    pub reserve: u64,
-    /// Append one JSON line per generation round to this file (TODO B6); `None` = off.
-    pub round_log: Option<std::path::PathBuf>,
-    /// Image input (TODO V7): the mmproj file; `None` = text only, nothing of vision is built.
-    pub vision: Option<VisionOptions>,
-    /// `<|im_start|>`: a prompt's second one starts the first user turn, where the system message ends
-    /// (TODO DC9: a checkpoint is kept there); `None` = unknown.
-    pub turn_start: Option<u32>,
-}
-
-impl Options {
-    /// The measured serving configuration (TODO 6.6 / 7.7): 131072 cells in Q8_0, depth 2 with the
-    /// margin gate 0.5 / 1, shortlist 40,960.
-    pub fn serving() -> Options {
-        Options {
-            ctx: 131072,
-            kv_q8: true,
-            depth: spec::Depth::SERVING,
-            suffix: None,
-            shortlist: 40960,
-            idle: None,
-            reserve: 1 << 30,
-            round_log: None,
-            vision: None,
-            turn_start: None,
-        }
-    }
-}
-
-/// One JSON line per round of `g` (TODO B6): request time (Unix seconds), prompt length, seed, then the
-/// fields of [`spec::RoundLog`]. Write errors are reported once per request and otherwise ignored.
-fn write_rounds(f: &mut impl std::io::Write, prompt: &[u32], seed: u32, g: &spec::Generated) {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64());
-    let r3 = |x: f32| (x as f64 * 1e3).round() / 1e3;
-    let mut r = Ok(());
-    for l in &g.stats.log {
-        let line = serde_json::json!({
-            "t": (t * 1e3).round() / 1e3, "prompt_n": prompt.len(), "seed": seed,
-            "pos": l.pos, "source": l.source.as_str(),
-            "drafted": l.drafted, "verified": l.verified, "accepted": l.accepted,
-            "match_k": l.match_k, "region": l.region.map(|r| r.as_str()),
-            "margins": l.margins.iter().map(|&m| (m as f64 * 1e4).round() / 1e4).collect::<Vec<_>>(),
-            "short_miss": l.short_miss,
-            "draft_ms": r3(l.draft_ms), "verify_ms": r3(l.verify_ms), "round_ms": r3(l.round_ms),
-            "moe_misses": l.moe_misses, "moe_miss_runs": l.moe_miss_runs,
-            "moe_dma_bytes": l.moe_dma_bytes, "moe_dma_ms": r3(l.moe_dma_ms),
-            "moe_layer_misses": l.moe_layer_misses.as_slice(),
-            "moe_miss_ids": l.moe_miss_ids.iter().map(|&(a, b)| [u32::from(a), u32::from(b)]).collect::<Vec<_>>(),
-        });
-        r = r.and_then(|_| writeln!(f, "{line}"));
-    }
-    if let Err(e) = r.and_then(|_| f.flush()) {
-        eprintln!("engine: round log: {e}");
-    }
-}
+mod marks;
+use marks::header_marks;
+mod options;
+pub use options::Options;
+mod request;
 
 fn failure(e: gpu::Error) -> Failure {
     match e {
@@ -106,6 +42,20 @@ pub fn run(
     loaded: Arc<AtomicBool>,
 ) {
     let mut broken: Option<String> = None;
+    if opt.preload {
+        // serves until the senders are gone or the card is freed (`idle`); later loads are lazy
+        let r = serve(&rx, &mut None, &w, &eog, &special, &opt, &loaded);
+        loaded.store(false, Ordering::Relaxed);
+        match r {
+            Ok(()) => {}
+            Err(Failure::Internal(m)) => {
+                eprintln!("engine: {m}");
+                broken = Some(m);
+            }
+            // the card is busy or short of memory: the first request tries again and answers 503
+            Err(e) => eprintln!("engine: preload: {e:?}"),
+        }
+    }
     while let Ok(job) = rx.recv() {
         if let Some(why) = &broken {
             job.sink.finish(Err(Failure::Unavailable(format!(
@@ -221,22 +171,19 @@ fn serve(
     }
     let mut sess = Session::default();
     let mut load_s = t_load.elapsed().as_secs_f64();
+    let waited = next.is_some();
     // TODO B6: a log that cannot be opened is reported, not fatal
-    let mut round_log = opt.round_log.as_ref().and_then(|p| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .map_err(|e| eprintln!("engine: round log {}: {e}", p.display()))
-            .ok()
-            .map(std::io::BufWriter::new)
-    });
+    let mut round_log = opt.round_log.as_deref().and_then(crate::rounds::open);
     // While the model sits in VRAM the n-gram table stays in RAM: a row that memory pressure evicted
     // costs 0.4–1.0 ms per token (TODO L7). On its own thread: a cold table is 11.5 GB of reads.
     let mut pin = None;
     if result.is_ok() {
         loaded.store(true, Ordering::Relaxed);
         eprintln!("engine: model loaded in {load_s:.2} s");
+        if !waited {
+            // loaded at start (`preload`): no request's `load_ms`
+            load_s = 0.0;
+        }
         let n_ring = dec.moe_cache_info().map_or(0, |x| x.3);
         let gdn_mode = if std::env::var_os("PF_GDN_WMMA").is_some_and(|v| v == "1") {
             "wmma"
@@ -303,34 +250,19 @@ fn serve(
                 .map_or(0, |d| d.subsec_nanos() ^ d.as_secs() as u32)
         });
         let mut rng = Mt19937::new(seed);
-        let mut on_tokens = |t: &[u32]| sink.tokens(t);
+        let t_req = std::time::Instant::now();
         // A cold request takes over the decoder. Older parked conversations
         // still own their host buffers and can be resumed by later requests.
         let mut cold = Session::default();
-        let t_req = std::time::Instant::now();
         let (mut cold_parked, mut cold_park_s) = (false, 0.0);
-        // XT52 Route A (`CKPT_EVERY`): prompt-checkpoint interval override for measurement. The cold
-        // branch below stays at 0: cold requests take no resumable checkpoints.
-        let ckpt_every_env = std::env::var("CKPT_EVERY")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(spec::Config::CKPT_EVERY);
-        let (session, ckpt_every, ckpt_gen, park) = if req.cache_prompt {
-            (
-                &mut sess,
-                ckpt_every_env,
-                spec::Config::CKPT_GEN,
-                spec::Config::PARK,
-            )
-        } else {
-            // This request resets the decoder: park the live sequence first so a later
-            // cache_prompt:true request resumes it instead of re-prefilling (SWAP_MIN gate inside).
-            let t = Instant::now();
-            cold_parked = sess.park_live(&mut dec, spec::Config::PARK);
-            cold_park_s = t.elapsed().as_secs_f64();
-            sess.clear();
-            (&mut cold, 0, 0, 0)
-        };
+        let (session, ckpt_every, ckpt_gen, park) = session_for(
+            &mut sess,
+            &mut dec,
+            req.cache_prompt,
+            &mut cold,
+            &mut cold_parked,
+            &mut cold_park_s,
+        );
         // images: embeddings from the tower (or its cache) before the prompt is fed
         let (rows, image_encoded, image_s) = match (&mut tower, req.images.is_empty()) {
             (_, true) => (Vec::new(), 0, 0.0),
@@ -359,45 +291,53 @@ fn serve(
             [(0, 0); 4]
         };
         if let Some(t) = opt.turn_start {
-            let at = req.prompt.iter().enumerate().filter(|e| *e.1 == t).nth(1);
-            session.set_header(at.map_or(0, |e| e.0));
+            session.set_headers(&header_marks(&req.prompt, t, opt.system_role));
         }
         let tier0 = dec.tier_acc();
-        let r = spec::generate_in(
-            w,
-            &mut dec,
-            session,
-            &req.prompt,
-            Some(&mut rng),
-            spec::Config {
-                n: req.max_tokens,
-                depth: opt.depth,
-                suffix: opt.suffix,
-                images: &cells,
-                params: SampleParams {
-                    temp: req.sampling.temp,
-                    top_k: req.sampling.top_k,
-                    top_p: req.sampling.top_p,
-                    min_p: req.sampling.min_p,
-                    repeat: req.sampling.repeat,
-                    freq: req.sampling.freq,
-                    present: req.sampling.present,
-                    n_hist: req.sampling.last_n.min(engine::sample::MAX_HIST as u32),
-                    ..SampleParams::bench()
+        let params = SampleParams {
+            temp: req.sampling.temp,
+            top_k: req.sampling.top_k,
+            top_p: req.sampling.top_p,
+            min_p: req.sampling.min_p,
+            repeat: req.sampling.repeat,
+            freq: req.sampling.freq,
+            present: req.sampling.present,
+            n_hist: req.sampling.last_n.min(engine::sample::MAX_HIST as u32),
+            ..SampleParams::bench()
+        };
+        let mut run = |prompt: &[u32], n: usize, on_tokens: &mut dyn FnMut(&[u32]) -> bool| {
+            spec::generate_in(
+                w,
+                &mut dec,
+                session,
+                prompt,
+                Some(&mut rng),
+                spec::Config {
+                    n,
+                    depth: opt.depth,
+                    suffix: opt.suffix,
+                    images: &cells,
+                    params,
+                    eog,
+                    tamper: None,
+                    first_logits: false,
+                    prompt_window: true,
+                    prefill: true,
+                    ckpt_every,
+                    ckpt_gen,
+                    park,
+                    on_tokens: Some(on_tokens),
+                    cancel: Some(&cancel),
+                    round_log: round_log.is_some(),
                 },
-                eog,
-                tamper: None,
-                first_logits: false,
-                prompt_window: true,
-                prefill: true,
-                ckpt_every,
-                ckpt_gen,
-                park,
-                on_tokens: Some(&mut on_tokens),
-                cancel: Some(&cancel),
-                round_log: round_log.is_some(),
-            },
-        );
+            )
+        };
+        let r = match &req.think_budget {
+            Some(b) => {
+                crate::budget::run(&req.prompt, b, req.max_tokens, &cancel, sink.as_mut(), run)
+            }
+            None => run(&req.prompt, req.max_tokens, &mut |t| sink.tokens(t)),
+        };
         if let (Some(b), Some(a)) = (mc_before, dec.moe_cache_stats()) {
             let d = a.delta(&b);
             let mut per_layer = String::new();
@@ -507,29 +447,10 @@ fn serve(
                     pre_join_s: s.pre_join_s,
                     slot_promotions: promoted,
                 };
-                sink.finish(Ok(GenStats {
-                    prompt_n: req.prompt.len() - s.reused,
-                    cache_n: s.reused,
-                    prompt_s: s.prompt_s,
-                    predicted_n: g.tokens.len(),
-                    predicted_s: s.gen_s,
-                    draft_n: s.drafted,
-                    draft_n_accepted: s.accepted,
-                    eog: g.eog,
-                    load_s,
-                    first_s: s.first_s,
-                    total_s: t_req.elapsed().as_secs_f64(),
-                    round_ms: s.round_s.iter().map(|x| x * 1e3).collect(),
-                    host_us: s.host.per_round_us(s.gen_s, s.rounds + s.plain_steps),
-                    short_miss: s.short_miss,
-                    image_n: req.images.len(),
-                    image_encoded,
-                    image_s,
-                    parked: s.parked || cold_parked,
-                    unparked: s.unparked,
-                    swap_s: s.swap_s + cold_park_s,
-                    session,
-                }));
+                let image = (image_encoded, image_s);
+                let (p, c) = (cold_parked, cold_park_s);
+                let st = gen_stats(&g, &req, load_s, t_req, image, p, c, session);
+                sink.finish(Ok(st));
                 load_s = 0.0;
             }
             Err(e) => {

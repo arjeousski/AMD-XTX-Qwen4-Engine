@@ -126,6 +126,7 @@ fn main() {
                 .unwrap_or_else(|_| die("--idle-unload: seconds".into())),
         )
     });
+    opt.preload = a.iter().any(|x| x == "--preload");
     opt.round_log = arg("--round-log").map(std::path::PathBuf::from);
     let format = parsed("--prefill", "f16");
     engine::decode::set_prefill_format(
@@ -225,6 +226,33 @@ fn main() {
     let loaded = Arc::new(AtomicBool::new(false));
     let mut app =
         App::new(&w.model, opt.ctx as usize, tx, loaded.clone()).unwrap_or_else(|e| die(e));
+    if let Some(name) = arg("--alias") {
+        app.model_id = name;
+    }
+    let number = |k: &str| {
+        arg(k).map(|v| {
+            v.parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .unwrap_or_else(|| die(format!("{k} {v}: a number")))
+        })
+    };
+    app.defaults = server::api::SamplingOverrides {
+        temp: number("--temp"),
+        top_p: number("--top-p"),
+        top_k: arg("--top-k").map(|v| {
+            v.parse()
+                .unwrap_or_else(|_| die(format!("--top-k {v}: a whole number")))
+        }),
+        present: number("--presence-penalty"),
+    };
+    app.reasoning_budget = arg("--reasoning-budget").map(|s| {
+        s.parse()
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| die("--reasoning-budget: a number of tokens".into()))
+    });
+    app.no_tools_note = a.iter().any(|x| x == "--no-tools-note");
     if let Some(v) = &opt.vision {
         let m = model::gguf::Model::open(&v.mmproj)
             .unwrap_or_else(|e| die(format!("cannot open {}: {e}", v.mmproj.display())));
@@ -240,6 +268,8 @@ fn main() {
         "mmproj": opt.vision.as_ref().map(|v| v.mmproj.display().to_string()),
         "image_tokens": opt.vision.as_ref().map(|_| [image_min, image_max, image_cap]),
         "mtp_block": mtp.name(),
+        "reasoning_budget": app.reasoning_budget,
+        "no_tools_note": app.no_tools_note,
         "kv": if opt.kv_q8 { "q8_0" } else { "f16" },
         "spec_depth": opt.depth.drafts(),
         "margins": opt.depth.margins(),
@@ -261,6 +291,10 @@ fn main() {
     });
     let (eog, special) = (app.eog.clone(), app.tok.special_ids());
     opt.turn_start = app.tok.token_id("<|im_start|>");
+    opt.system_role = match app.tok.encode("system", false)[..] {
+        [id] => Some(id),
+        _ => None,
+    };
     let worker = std::thread::Builder::new()
         .name("engine".into())
         .spawn(move || engine_worker::run(rx, w, eog, special, opt, loaded))

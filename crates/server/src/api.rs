@@ -32,22 +32,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
-use template::{ChatTemplate, Effort};
+use template::ChatTemplate;
 use tokenizer::{TokenType, Tokenizer};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+mod defaults;
+pub use defaults::SamplingOverrides;
+use defaults::*;
 mod images;
 pub use images::VisionApi;
 mod prepare;
 pub use prepare::*;
 mod prompt_tokens;
 use prompt_tokens::PromptTokens;
+mod anthropic;
 mod chat;
+mod effort;
+mod json_mode;
 use chat::*;
 mod report;
 use report::*;
 
-/// The name the server answers with (any requested model name is accepted).
+/// The name the server answers with unless `--alias` gives another (any requested name is accepted).
 pub const MODEL_ID: &str = "amd-engine";
 
 #[derive(Default)]
@@ -63,6 +69,8 @@ pub struct Metrics {
     pub predicted_us: AtomicU64,
     pub drafted: AtomicU64,
     pub accepted: AtomicU64,
+    /// Tokens produced so far, counted as they come (`/slots`).
+    pub live_tokens: AtomicU64,
 }
 
 pub struct App {
@@ -73,7 +81,17 @@ pub struct App {
     pub vision: Option<VisionApi>,
     /// Context cells of the decoder.
     pub ctx: usize,
+    /// `--reasoning-budget`: the thinking budget of a request that sends no `thinking_budget_tokens`
+    /// (`None`: unlimited). Never more than three quarters of `max_tokens`, so an answer has room.
+    pub reasoning_budget: Option<usize>,
+    /// `--no-tools-note`: a request without tools and without a system message gets one that says
+    /// it has no tools.
+    pub no_tools_note: bool,
     pub eog: Vec<u32>,
+    /// The model's name in every response: [`MODEL_ID`], or `--alias`.
+    pub model_id: String,
+    /// Sampling defaults from the command line.
+    pub defaults: SamplingOverrides,
     /// Tokens whose text is no part of an answer (control tokens other than the thinking / tool tags).
     hidden: Vec<bool>,
     jobs: Sender<Job>,
@@ -129,7 +147,11 @@ impl App {
             prompt_tokens,
             vision: None,
             ctx,
+            reasoning_budget: None,
+            no_tools_note: false,
             eog,
+            model_id: MODEL_ID.into(),
+            defaults: SamplingOverrides::default(),
             hidden,
             jobs,
             loaded,
@@ -160,6 +182,9 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/chat/completions", post(chat))
+        .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
+        .route("/slots", get(slots))
         .route("/v1/models", get(models))
         .route("/models", get(models))
         .route("/health", get(health))
@@ -232,13 +257,26 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({
         "object": "list",
         "data": [{
-            "id": MODEL_ID,
+            "id": app.model_id,
             "object": "model",
             "created": app.started,
             "owned_by": "amd-engine",
             "meta": {"n_ctx": app.ctx, "n_vocab": app.tok.tokens.len(), "engine": app.config},
         }],
     }))
+}
+
+/// llama-server's slot view, which clients poll to tell a busy server from a frozen one: one slot,
+/// and `n_decoded` grows while an answer is written.
+async fn slots(State(app): State<Arc<App>>) -> Json<Value> {
+    let m = &app.metrics;
+    Json(json!([{
+        "id": 0,
+        "n_ctx": app.ctx,
+        "is_processing": m.pending.load(Ordering::Relaxed) > 0,
+        "id_task": m.requests.load(Ordering::Relaxed),
+        "next_token": [{"n_decoded": m.live_tokens.load(Ordering::Relaxed)}],
+    }]))
 }
 
 /// Always 200 once the server listens: the model is loaded by the first request.
