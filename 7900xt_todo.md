@@ -105,7 +105,7 @@ High-level log of every XT probe; detail and method notes live in the entries be
   ≈ 0. **The XT35 grab-bag is fully closed.** See XT48.
 
 - **XT50** 1M-context support (2026-12-11, **plan only**): the GGUF declares `context_length` 1048576 (verified by header scan); the only hard gate is the `--ctx` whitelist in `main.rs`. Arbitrary sizes are the design (round down to a multiple of 256 — the `cols.rs` assert — capped by the model's declared length): every size formula is already continuous in ctx. The one real cost at 1M is pooled indexer keys (+553 MiB reserve vs 262k), which squeezes pool/spill — measure at load before adopting. See XT50 (incl. arbitrary-ctx addendum).
-- **XT53** harden `Commands::drop` vs in-flight async submission (2026-12-11, **candidate — safety**): `Drop` frees the command buffer to the pool unconditionally; dropping a still-executing `submit_async` buffer corrupts the next recording (device lost — found via XT52 route B's first build). Fix in the gpu crate: track submitted state, wait on drop only when submitted-unawaited. See XT53.
+- **XT53** harden `Commands::drop` vs in-flight async submission (2026-12-11, **done — built + verified**): `Drop` frees the command buffer to the pool unconditionally; dropping a still-executing `submit_async` buffer corrupts the next recording (device lost — found via XT52 route B's first build). Implemented: a `submitted` AtomicBool marked by `submit_async`; Drop does `device_wait_idle` before freeing when set (the awaited/unawaited distinction needs caller cooperation, and the signal-semaphore variant is unsafe — run.rs destroys the sems before dropping chunks). p-deep TEXT IDENTICAL; tests 144/3 unchanged. The same window's apparent crash loop was probe misrouting (test-entry payloads), not XT53. See XT53.
 
 ## Open
 
@@ -2189,7 +2189,7 @@ appends through a chunk from 24 cells, opt-in `--preload`, needle retrieval suit
     serving** — same TTFT win without B’s cache cost.
   - Identity proxies: 0 mismatches across all (workload, session) groups; decode flat in all arms.
 
-### XT53 — harden `Commands::drop` against in-flight async submission (2026-12-11, **candidate — safety**)
+### XT53 — harden `Commands::drop` against in-flight async submission (2026-12-11, **done — built + verified**)
 
 - **Hazard** (found via XT52 Route B's first build, `device lost … WRITE_INVALID`):
   `impl Drop for Commands` (`crates/gpu/src/record.rs:256`) unconditionally returns
@@ -2209,6 +2209,43 @@ appends through a chunk from 24 cells, opt-in `--preload`, needle retrieval suit
   hold-until-fence workaround can be simplified to a plain drop.
 - **Files**: `crates/gpu/src/record.rs` (Drop + submitted flag),
   `crates/gpu/src/exec.rs` (`submit_async` marking), callers above.
+
+### XT53 implementation record (2026-12-11, done)
+
+- **Built** (uncommitted at time of writing; `crates/gpu/src/record.rs` 3 edits,
+  `crates/gpu/src/exec.rs` 1 edit, lint baseline re-frozen exec.rs 414→419):
+  `Commands` gains `submitted: AtomicBool`, set by `submit_async` after a successful
+  fence-less `queue_submit`; `impl Drop` now does `device_wait_idle()` before
+  `free_command_buffers` when the flag is set. A failed submit leaves the flag clear,
+  so F1's rollback path still frees immediately.
+- **Deviation from the suggested shape**: drop waits on *every* submitted buffer, not
+  only submitted-but-unawaited. Telling the two apart needs caller cooperation (an
+  `awaited` mark at every wait site), and storing the signal semaphore on `Commands`
+  is unsafe — `run.rs` destroys `dma_sem`/`comp_sem` *before* the chunk Vecs drop, so
+  a stored-handle wait would be use-after-free. The idle-sync on an already-landed
+  buffer costs ~15 × <0.1 ms per prefill (negligible vs 27 s prompts); the true misuse
+  path converts device-lost corruption into an observable stall, as intended.
+- **Verified**: rustfmt + clippy `-D warnings` clean; `cargo test --workspace
+  --no-fail-fast` 144 passed / 3 failed — the same pre-existing reference-parity trio.
+  Binary `a379045591994ee3`. p-deep (79K) TEXT IDENTICAL to the post-merge baseline
+  (`mrg-pdeep.out`, 590 chars) on both the swap-test entry and a standalone :5805
+  server; standalone survived 180 s idle after the canary; main stable with
+  `{"status":"ok","loaded":true}` on the new binary (pid 90109, `CKPT_EVERY=4096`
+  intact, follow-up probe returned content='4' finish=stop). The ring `submit_async`
+  path is exercised by every prefill (moe_cache + MOE_RING_KEEP stats in captures).
+- **Ops finding — the "crash loop" was probe misrouting, not XT53**: during the first
+  smoke window the swap-managed instance appeared to die seconds after each p-deep
+  canary (4 restarts, silent, no stderr trace, `oom_kill=0`, no cgroup MemoryMax).
+  Root cause: `p-deep.json` and `tt-p-sanity.json` carry `"model": "amd-engine-test"`
+  — they route to the TEST entry (`ttl: 300`, dynamic `${PORT}`, no `CKPT_EVERY`,
+  `--round-log`), while the smoke script unloaded *main*. Test and main cannot coexist
+  (one ~20 GiB instance fills the device heap), so every probe cycled swap's
+  load/evict/ttl logic and killed whichever instance held VRAM — including main when a
+  parallel consumer had loaded it. XT53 was exonerated by the standalone repro + idle
+  stability. **Lesson**: check a payload's `model` field before interpreting a restart
+  as a crash; a script that unloads one entry must send payloads routed to that same
+  entry (the XT29-era merge smoke got this right — it unloaded and probed test).
+- Serving: main reloaded on the XT53 binary; test entry left unloaded.
 
 ### Result-file cleanup (2026-12-11, per user instruction)
 
