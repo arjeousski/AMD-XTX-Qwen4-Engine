@@ -345,6 +345,8 @@ fn serve(
         };
         let cells = tower::cells(&req.images, &rows);
         let mc_before = dec.moe_cache_stats();
+        let dma_ledger_on = gpu::dma_enabled(); // XT39: DMA_LEDGER=0 disables
+        let dma0 = if dma_ledger_on { gpu::dma_snapshot() } else { [(0, 0); 4] };
         if let Some(t) = opt.turn_start {
             let at = req.prompt.iter().enumerate().filter(|e| *e.1 == t).nth(1);
             session.set_header(at.map_or(0, |e| e.0));
@@ -425,6 +427,17 @@ fn serve(
                 slot_tag,
                 per_layer,
             );
+        }
+        if dma_ledger_on {
+            let dma1 = gpu::dma_snapshot();
+            use std::fmt::Write;
+            let mut parts = String::new();
+            for (i, n) in ["kv", "prefill", "moe", "other"].iter().enumerate() {
+                let b = dma1[i].0.saturating_sub(dma0[i].0);
+                let c = dma1[i].1.saturating_sub(dma0[i].1);
+                let _ = write!(parts, " {} {:.1} MiB/{}", n, b as f64 / (1024.0 * 1024.0), c);
+            }
+            eprintln!("dma ledger:{parts}");
         }
         // blocks promoted into the slot cache during this request (a failed read leaves it unknown)
         let promoted = match (dec.kv_hot().is_some(), dec.slot_promotions()) {

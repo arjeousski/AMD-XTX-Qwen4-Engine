@@ -21,6 +21,7 @@ impl<'g> Decoder<'g> {
         } else {
             self.gpu.record(self.timed)?
         };
+        r.cat = gpu::DmaCat::Prefill; // XT39 ledger
         // Debug: PF_LAYERS = number of trunk layers to run (the last combine still happens).
         let n_layers = std::env::var("PF_LAYERS")
             .ok()
@@ -136,6 +137,7 @@ impl<'g> Decoder<'g> {
 
         let mut compute_chunks = Vec::with_capacity(spilled.len() + 1);
         let mut r = self.gpu.record(false)?;
+        r.cat = gpu::DmaCat::Prefill; // XT39 ledger
         let mut m = 0usize;
         let mut pending: Option<Combine> = None;
         let combine = |r: &mut Recorder<'g>, res: u64, c: Combine| {
@@ -199,6 +201,7 @@ impl<'g> Decoder<'g> {
                 } else if sp_idx < spilled.len() && spilled[sp_idx] == il {
                     compute_chunks.push(r.finish()?);
                     r = self.gpu.record(false)?;
+                    r.cat = gpu::DmaCat::Prefill; // XT39 ledger
                     let ring_w = mc.ring_moe_w(il, sp_idx % n_ring, &l.moe);
                     self.pf_moe(&mut r, pf, &ring_w, n);
                     // XT31 harvest: snapshot this layer's routing ids into the accumulator before
@@ -239,6 +242,7 @@ impl<'g> Decoder<'g> {
         let mut dma_chunks = Vec::with_capacity(spilled.len());
         for (k, &il) in spilled.iter().enumerate() {
             let mut dr = self.gpu.record(false)?;
+            dr.cat = gpu::DmaCat::Moe; // XT39: ring-ahead weight streaming is MoE DMA
             mc.record_ring_copy(&mut dr, il, k % n_ring);
             dma_chunks.push(dr.finish()?);
         }

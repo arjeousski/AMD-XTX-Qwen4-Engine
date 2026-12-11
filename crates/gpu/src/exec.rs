@@ -100,6 +100,7 @@ impl Gpu {
                 n_barrier: 0,
                 marks: Vec::new(),
                 span: false,
+                cat: crate::dma::DmaCat::Other,
             };
             if timed {
                 self.device
@@ -256,6 +257,7 @@ impl Gpu {
                 n_dispatch: 0,
                 n_barrier: 0,
                 span: false,
+                cat: crate::dma::DmaCat::Other,
             };
             f(&mut r);
             self.device

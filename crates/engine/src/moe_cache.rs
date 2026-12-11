@@ -591,6 +591,7 @@ impl MoeCache {
             let exp_bytes = cl.stride[0] + cl.stride[1] + cl.stride[2];
             self.stats.dma_bytes += (n_miss as u64) * exp_bytes;
             gpu.run_reusable(&self.copy_cmd, |r| {
+                r.cat = gpu::DmaCat::Moe; // XT39 ledger (per-miss path)
                 for (i, &(e, _)) in misses[..n_miss].iter().enumerate() {
                     let (buf, dst_base) = dsts[i];
                     let eu = e as u64;
@@ -739,6 +740,7 @@ impl MoeCache {
         self.stats.miss_runs += 1;
         self.stats.dma_bytes += dma_bytes;
         gpu.run_reusable(&self.copy_cmd, |r| {
+            r.cat = gpu::DmaCat::Moe; // XT39 ledger
             for &(sb, so, db, doff, sz) in &jobs {
                 r.copy_raw(sb, so, db, doff, sz);
             }

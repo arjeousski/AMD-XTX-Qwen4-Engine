@@ -162,6 +162,7 @@ impl<'g> Decoder<'g> {
         let n = self.caches.len();
         let group = if which == TRUNK { 0..n - 1 } else { n - 1..n };
         self.gpu.once(|r| {
+            r.cat = gpu::DmaCat::Kv; // XT39 ledger
             for i in group {
                 let (card, host) = (&self.caches[i], &self.hosts[i]);
                 for (co, ho) in [(c.k(), c.hk()), (c.v(), c.hv())] {

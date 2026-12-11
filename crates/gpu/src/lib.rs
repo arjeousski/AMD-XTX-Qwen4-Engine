@@ -36,6 +36,8 @@ pub use exec::ReusableCmd;
 mod staging;
 pub use staging::*;
 mod record;
+pub mod dma;
+pub use dma::{dma_enabled, dma_note, dma_snapshot, DmaCat};
 pub use record::*;
 
 pub fn gib(b: u64) -> f64 {

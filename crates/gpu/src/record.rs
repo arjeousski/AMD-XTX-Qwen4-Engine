@@ -28,6 +28,8 @@ pub struct Recorder<'g> {
     pub(crate) n_dispatch: usize,
     pub(crate) n_barrier: usize,
     pub(crate) span: bool,
+    /// DMA ledger category for copies recorded on this recorder (XT39); default [`DmaCat::Other`].
+    pub cat: crate::dma::DmaCat,
 }
 
 impl<'g> Recorder<'g> {
@@ -150,10 +152,29 @@ impl<'g> Recorder<'g> {
     pub fn copy(&mut self, src: &Buffer, src_off: u64, dst: &Buffer, dst_off: u64, size: u64) {
         src.check("copy source", src_off, size);
         dst.check("copy destination", dst_off, size);
-        self.copy_raw(src.buf, src_off, dst.buf, dst_off, size);
+        // XT39 ledger: PCIe DMA only — exactly one side in host memory (GTT). Device<->Bar is
+        // intra-card copy-engine traffic and stays out of the ledger.
+        if (src.heap == crate::Heap::Host) != (dst.heap == crate::Heap::Host) {
+            crate::dma::dma_note(self.cat, size);
+        }
+        self.copy_raw_at(src.buf, src_off, dst.buf, dst_off, size);
     }
 
+    /// Raw-handle copy; no heap info available, so counted unconditionally — every current user
+    /// is a genuine host->device expert-weight transfer (XT39 ledger).
     pub fn copy_raw(
+        &mut self,
+        src: vk::Buffer,
+        src_off: u64,
+        dst: vk::Buffer,
+        dst_off: u64,
+        size: u64,
+    ) {
+        crate::dma::dma_note(self.cat, size);
+        self.copy_raw_at(src, src_off, dst, dst_off, size);
+    }
+
+    fn copy_raw_at(
         &mut self,
         src: vk::Buffer,
         src_off: u64,
