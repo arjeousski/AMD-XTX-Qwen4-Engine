@@ -195,6 +195,9 @@ impl<'g> Decoder<'g> {
                         .gpu
                         .submit_async(&cmds, true, None, Some((sem, drain_val)))
                     {
+                        // Review F1: roll the counter back so the next checkpoint's fence does
+                        // not wait forever for a signal that was never submitted.
+                        self.ckpt_drain_val -= 1;
                         self.slot_free.push(buf);
                         return Err(e);
                     }

@@ -78,7 +78,14 @@ fn park_budget() -> u64 {
     *B.get_or_init(|| {
         let g = std::env::var("PARK_BUDGET_GIB")
             .ok()
-            .map_or(4u64, |v| v.parse().expect("PARK_BUDGET_GIB"));
+            .and_then(|v| match v.parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    eprintln!("PARK_BUDGET_GIB: unparseable value; using the 4 GiB default");
+                    None
+                }
+            })
+            .unwrap_or(4u64);
         assert!((1..=64).contains(&g), "PARK_BUDGET_GIB = {g}");
         g << 30
     })

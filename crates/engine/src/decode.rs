@@ -380,6 +380,13 @@ impl<'g> Decoder<'g> {
 
     pub fn destroy(mut self) {
         let g = self.gpu;
+        // Review F2: prove any in-flight staged drain landed before freeing its command
+        // buffer, the staging buffer and the slot buffers (the XT52 Commands::drop hazard).
+        if self.ckpt_drain_val > 0
+            && let Some(sem) = self.ckpt_sem
+        {
+            let _ = g.wait_semaphore(sem, self.ckpt_drain_val);
+        }
         self.cmd = None;
         self.cmd_quiet = None;
         self.cmd_mtp = None;

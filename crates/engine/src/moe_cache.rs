@@ -274,7 +274,10 @@ impl MoeCache {
             .min(u16::MAX as u64 - 1) as usize;
         // XT6 measurement knob (WIP, uncommitted): cap the pool to simulate a promotion's slot loss.
         if let Ok(cap) = std::env::var("MOE_SLOTS_MAX") {
-            n_slots_max = n_slots_max.min(cap.parse().expect("MOE_SLOTS_MAX: slots"));
+            // Review F4: an unparseable cap is ignored (like the other knobs), not a panic.
+            if let Ok(c) = cap.parse::<usize>() {
+                n_slots_max = n_slots_max.min(c);
+            }
         }
         let pool_bytes = (n_slots_max as u64 * slot_bytes).max(kv_planes_bytes);
         let n_slots_deep = ((pool_bytes.saturating_sub(kv_planes_bytes)) / slot_bytes)
