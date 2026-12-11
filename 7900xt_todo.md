@@ -42,6 +42,8 @@ High-level log of every XT probe; detail and method notes live in the entries be
   Verified on a quiet box: p-deep text IDENTICAL, misses 168≈167, ring 2; two sessions sharing the
   test entry caused the 503 storms (harness lesson in the detail section).
 - **XT38** upstream merge `fdb3d1f` + `92cf572` (2026-12-11): cold K/V staging per chunk, one-pass top-k to 131K, checkpoints+draft index kept for rewritten turns, session timings (`timings` response field), agent-session replayer, GPU fault guard (`Buffer::check`/`check_addr` on every recorded copy), DFlash2 research (not used). 7 textual conflicts resolved keeping both sides; one **semantic gap** — upstream's new `pf_attn` 8th arg (`ia = il/4`) missing at our XT30 `run_prefill_ring` call site, caught by the build. Merged as `06fece2`, build green. Smoke: p-deep (79K cold) text IDENTICAL, per-layer stats exactly the RK2 baseline (misses 167, DMA 37.85 ms), no fault-guard assertions; pool grew 569→580 slots (**683 total**, ring 2); prefill 2,769 tok/s (~28.6 s) vs ~33–34 s baseline → wall +~15 % at 79K (their claim: +28–30 % at cold 250K — not re-verified here). See XT38.
+- **XT39** per-subsystem DMA ledger (2026-12-11): always-on `gpu/src/dma.rs` accounting splits host↔device copies into kv/prefill/moe/other (PCIe-only filter in `copy()`; `copy_raw` unconditional); engine_worker prints a per-request `dma ledger:` line. First numbers (SP+RK, ctx 262144): sanity moe 354.2 MiB == old stat exactly (validation); **p-deep 79K: moe 66.8 GiB vs the old 271 MiB stat — ring-ahead re-streams each spill layer's full 256-expert set per chunk (~250× the ensure-only metric)**; kv 900 MiB (host overflow); prefill 0 (all intra-card); p-250k: moe 200.6 GiB, kv 2.9 GiB. See XT39.
+- **Level-matrix baseline** (`bench/bench_levels.py`, 2026-12-11): first full `ten`-profile run at the flagged XT39 build (control = SP+RK serving config, ctx 262144, 2 interleaved sessions, cold+warm × 5 workloads, 42 records; results `bench/results/levels-ten-20261211-084217.{md,jsonl}`, untracked). Cross-session drift ≤0.3 % (long250k cold prefill 2135..2142) — the respawn/interleave/warmup-discard method tames the ±5–8 % band from XT38. Ledger buckets cross-validate the XT39 probe (p-250k: moe 205,166 vs 205,418 MiB; kv 2,852 vs 2,857). Shallow regime (long40k): cold 2,705 prefill / 221.8 decode, warm decode 231.7 = fastest in matrix; ring re-streaming still moves 35.6 GiB there. See the baseline section.
 
 ## Open
 
@@ -1185,3 +1187,154 @@ the refreshed Table B's long128k@262144 row (200.1 / 2,604.3) is a mixed outlier
 prefill effect is not reproducible either (re-bench +3.3 % vs iso ~0 % on long128k; PF_STAGE=0
 long250k 2,133 vs re-bench-post 2,231 is confounded by session). If table precision matters, re-run
 the suite in one session. Merge commit + record committed (`06fece2`, `6fcf805`), not pushed.
+
+### XT39 — per-subsystem DMA ledger (kv / prefill / moe / other) (2026-12-11, **done — built, verified, first numbers**)
+
+**Question.** The only DMA number we had (`dma 271.4 MiB in 37.85 ms` on the `moe_cache:` stats line)
+counts MoE `ensure()` misses alone. KV tiering, prefill streaming, PLE and step/checkpoint traffic all
+move bytes unaccounted for. Can DMA be split into per-category buckets?
+
+**Built (always-on, pure accounting, no gate).** New `crates/gpu/src/dma.rs`: `DmaCat`
+{Kv, Prefill, Moe, Other} + a global atomic ledger (`[bytes, calls] × 4`) + `dma_snapshot()`,
+re-exported from `gpu`. `Recorder` gains a `cat` field (default `Other`). `copy()` records **PCIe DMA
+only** — exactly one side `Heap::Host` (Device↔Bar intra-card copy-engine traffic excluded by design);
+`copy_raw()` records unconditionally (raw handles carry no heap info; every current user is a genuine
+host→device expert-weight copy). Tags: `tier.rs` KV transfers → Kv; both `ensure()` copy paths
+(per-miss and bulk-jobs) + the ring-ahead `dr` recorders → Moe; prefill chunk recorders (`run.rs` ×3)
+→ Prefill. `engine_worker` snapshots before/after each request and prints
+`dma ledger: kv X MiB/C | prefill … | moe … | other …` next to the moe stats. Caveat: CPU-driven BAR
+writes (`copy_from_slice` into mapped memory) are PCIe traffic the ledger cannot see (no Recorder call).
+
+**First numbers** (test entry, SP+RK, ctx 262144):
+
+| Request | kv | prefill | moe | other |
+|---|---|---|---|---|
+| sanity (~25 tok) | 0 | 0 | 354.2 MiB / 654 | 63.1 MiB / 56 |
+| p-deep (79,162 tok) | 899.9 MiB / 858 | 0 | **66,831 MiB / 123,381** | 2,526 MiB / 1,452 |
+| p-250k (~250K tok) | 2,857 MiB / 2,728 | 0 | **205,418 MiB / 379,233** | 8,010 MiB / 4,509 |
+
+Validation: on the small request the ledger's moe bucket equals the `moe_cache:` stat dma **exactly**
+(354.2 == 354.2) — tagging correct, no double counting. Cross-binary arithmetic closes too: the
+pre-fix run's `other 419.0 MiB/713` = post-fix `moe 354.2/654 + other 63.1/56` (+1.6 MiB ≈ the
+one-miss difference between the two runs).
+
+**Findings.**
+1. **MoE ring-ahead re-streaming dominates long-prompt DMA by ~250×.** The old stat sees only decode's
+   `ensure()` misses (271 MiB on p-deep); the ledger shows **66.5 GiB more moving during prefill**: each
+   2048-token chunk re-copies each of the 4 spill layers' full 256-expert set host→pool
+   (`record_ring_copy` = 768 small copies per layer; the ring-copy path executes once per prompt chunk —
+   call/byte arithmetic confirms). 39 chunks × 4 × 768 ≈ 120K calls (observed 123K); 39 × 4 × ~428 MiB
+   ≈ 66.7 GiB (observed 66.5). Scales linearly with prompt (p-250k: 200 GiB / 379K calls ≈ 122 chunks
+   × 3.1K). Implies ~2.4 GB/s sustained under the dma/comp semaphore overlap — prefill is plausibly
+   PCIe-DMA-bound at long context.
+2. **KV host-overflow tiering is real but small**: 900 MiB on a 79K prompt (hot = 65536 → ~14K cells
+   evicted to host), 2.9 GiB at 250K.
+3. **prefill = 0 everywhere**: every prefill-phase copy (`pf.buf ↔ sc/states`, PLE, GDN, residual) is
+   Device↔Device/Bar intra-card → filtered by design; PF_STAGE staging does not cross PCIe in SP
+   geometry.
+4. **other** (2.5 GiB on p-deep, ~1.7 MiB/call average — slot-sized): step-buffer/logits/checkpoint
+   traffic plus untagged prefill-internal copies; ~4 % of the moe bucket, does not change the story.
+
+**Runtime flag + overhead.** `DMA_LEDGER=0` disables accounting and the print (default on; resolved once
+per process via `OnceLock`; when off, `dma_note` is one cached load + branch and nothing prints). Verified
+both directions on the test entry — off: 0 ledger lines after the request's `moe_cache:` line; on: present
+(`moe 352.6 MiB/651`) — using an adjacency check that defeats swap's per-model stderr replay. Overhead when
+on: ~2 relaxed atomics per recorded copy, CPU-side at record time — p-deep worst case ~250K atomics ≈ 1–2.5 ms
+across a ~30 s request (<0.01 %); zero GPU-side cost (no barriers/submissions added). Empirically the probe's
+timings sit inside this box's ±5 %/±8 % cross-session band (p-deep prefill 2,642 vs 2,769 baseline; p-250k
+decode 203.1 vs 193.8 — *higher*), and the ledger's cost ceiling is ~500× short of explaining any delta.
+Caveat: all 8 counters share one cache line — fine for single-threaded recording; XT9 concurrent recording
+would need padding or per-thread ledgers.
+
+**Status.** Code in tree, **uncommitted** (backups `*.bak-xt39`, `moe_cache.rs.bak-xt39b`, yaml
+`*.bak-xt39flag`). Main serving switched to the flagged build and verified warm. Follow-up candidate (**XT40?**): the per-chunk ring
+re-stream is unconditional full-set even though the pool (~1.1 GiB) cannot hold all 4 spill layers'
+experts (~1.7 GiB) — intra-prefill residency / skip-already-copied could cut long-prompt DMA
+substantially; needs care with the `k % n_ring` rotation and RK registration semantics.
+
+### XT41 — BAR-window expert tier / ring-copy staging (2026-12-11, **candidate**)
+
+- **Observation**: without Resizable BAR this machine exposes two VRAM heaps
+  (`crates/gpu/src/lib.rs` Heap docs): the GPU-only Device heap (pool/KV/scratch) and a
+  **1 GiB host-visible BAR window**. Device-heap allocations cannot be placed in the
+  window, so the ~650 MiB of it currently unused (weights 333.4 + prefill step/PLE 16.0 +
+  step/shortlist/ptrs ~0.3 of 1,024 MiB) is **stranded capacity** — unreachable by the
+  MoE pool budget, not zero-sum with it.
+- **Idea**: stage spill-layer experts in the BAR window and copy window→ring/pool
+  intra-card instead of host→ring over PCIe every chunk. XT7's `dma_probe` measured
+  **Bar→Device at 569 GB/s** on this box vs ~8.4 GB/s GTT→Device ceiling (engine
+  ring stream sustains only ~2.4 GB/s overlapped, XT39). Per-layer full set ≈ 415 MiB,
+  so ~1.5 of the 4 spill layers fit the free window; staging cost is one host→BAR copy
+  per layer per request (~50 ms), after which the 200 GiB @250k re-stream for staged
+  layers drops from ~24 s of bus time to ~0.4 s on-card. Complements XT40
+  (skip-already-resident): XT40 removes copies, this makes the remaining ones cheap.
+- **Costs/caveats**: per-copy call overhead (379K calls @250k) becomes the bottleneck
+  once bandwidth is free; **XT39 ledger blind spot** — BAR→Device copies have no Host
+  side, so the heap filter drops them from the moe bucket entirely. Implementing this
+  needs a ledger tweak (count BAR-sourced copies in their own bucket or as moe) or the
+  bench will misreport "DMA eliminated" instead of "DMA moved on-card". Registration/
+  RK semantics: ring slots still land in the Device pool; only the copy source changes.
+- **Prerequisites/checks first**: (a) BIOS Resizable BAR toggle — if available and
+  enabled, heaps merge and this whole item likely evaporates (pool gains the window);
+  check before building anything. (b) `dma_probe`-style BAR→Device bandwidth re-check
+  at ring copy sizes (~0.54 MiB) under load.
+- **Rejected from the same pass**: cold-KV history slice in BAR (promotion already
+  makes repeated access device-resident; first-touch saving ~0.3 s on a 112 s TTFT);
+  PLE gather table (CPU random reads via BAR are slower than RAM); checkpoints
+  (infrequent).
+- **Files**: `crates/gpu/src/dma.rs` (ledger heap filter), `crates/gpu/src/record.rs`
+  (`copy()`), `crates/engine/src/moe_cache.rs` (`record_ring_copy`, `ensure` source
+  tiers), `crates/engine/src/decode/prefill/run.rs` (ring dispatch). Bench:
+  `bench/bench_levels.py` already captures XT39 ledger columns (moe MiB will need the
+  BAR sub-bucket to show the win honestly).
+
+### Level-matrix baseline — `bench/bench_levels.py` first run (2026-12-11, **done**)
+
+Parallel session's new benchmark (script + `long40k.txt` workload untracked; no XT number claimed —
+XT40 stays reserved for the ring re-stream candidate from XT39). Ran the default **`ten` profile**:
+control variant (= serving config, SP+RK, flagged XT39 build), ctx 262144, 2 interleaved sessions with
+respawn, cold+warm over the full depth ladder — 42 records. Main serving was unloaded for the run
+(the script refuses to spawn with >1 GiB VRAM in use) and reloaded + verified warm after.
+
+Results: `bench/results/levels-ten-20261211-084217.{md,jsonl}` (untracked). Medians [range], cold:
+
+| Workload | prompt tok | prefill tok/s | decode tok/s | TTFT s | misses | ledger moe GiB | ledger kv MiB |
+|---|---|---|---|---|---|---|---|
+| short | 1,923 | 3,077 [2,983..3,244] | 199.5 [193.9..205.9] | 0.65 | 205 | 2.0 | 23 |
+| long40k (shallow) | 42,282 | 2,706 [2,686..2,725] | 221.8 [213.8..229.9] | 15.7 | 426 | 34.8 | 479 |
+| long80k | 65,291 | 2,704 [2,691..2,716] | 212.3 [206.3..218.4] | 24.2 | 399 | 52.6 | 748 |
+| long128k | 127,998 | 2,493 [2,483..2,502] | 220.3 [215.1..225.6] | 51.4 | 342 | 102.9 | 1,461 |
+| long250k | 249,978 | 2,139 [2,135..2,142] | 201.5 [200.2..202.8] | 116.9 | 304 | 200.4 | 2,852 |
+
+**Observations.**
+1. **Method validates**: cross-session drift ≤0.3 % on long250k cold prefill (2,135..2,142) — the
+   respawn + interleaving + warmup-discard design tames the ±5–8 % cross-session band that caused
+   the XT38 false regression. Future A/Bs should prefer this harness over single cold runs.
+2. **XT39 ledger cross-validates across processes**: p-250k moe 205,166 MiB here vs 205,418 in the
+   probe; kv 2,852 vs 2,857 — the ledger is stable and its numbers are workload-invariant at 250K.
+3. **Ring re-streaming is KV-regime-independent**: long40k (shallow/inline-KV regime) still moves
+   34.8 GiB of MoE DMA cold (21 chunks × 4 layers × ~428 MiB ≈ 36 GiB ✓). The XT40 candidate
+   (skip already-resident experts) applies at every depth, not just deep context.
+4. **Shallow regime decodes fastest**: long40k warm decode 231.7 tok/s = matrix high; cold decode
+   221.8 also beats long80k/128k/250k — the plain-kernel path has no slot/top-k overhead below 63,488.
+5. long250k cold (2,139 / 201.5 / 116.9 s) vs Table B's 2,231 / 193.8 / 112.1 s: different session +
+   harness; inside the documented band, not a regression signal.
+6. `prefill` ledger bucket = 0 throughout ✓ (intra-card by design, as recorded in XT39). Warm-protocol
+   medians mix resume rows (cache_prompt=true re-run) with full-cache-hit rows (~90–100 tok/s
+   "prefill" = resume overhead dominated) — decode is the meaningful warm column, as designed.
+
+**Status.** Script, workload and results are **untracked/uncommitted** (parallel-session artifact +
+this baseline record). No code changes from this run; main serving back on the flagged build, warm.
+
+- **Correction (2026-12-11, later)**: the "~500 MiB desktop visible" figure quoted in
+  `memory.rs` comments (2026-12-06) does **not** describe the current box — verified
+  via /dev/dri fd holders: no compositor/desktop process exists (shell-only, all
+  sessions non-graphical); only amd-engine-server and the CPU embedding server hold
+  the GPU. So the ~650 MiB unused BAR window above is genuinely free today (modulo
+  the embedding server's small host-visible allocations). It would shrink if a
+  graphical session were ever started; size any BAR tier from the BAR heap budget at
+  load, not from a fixed 650 MiB assumption. Consequently the ReBAR/iGPU-migration
+  options discussed alongside this entry are moot while the box stays headless —
+  ReBAR's remaining value would be letting the Device pool allocate anywhere in
+  VRAM (~+400 slots at current target if `MOE_TARGET_MIB` were raised; pool is
+  target-capped regardless).
