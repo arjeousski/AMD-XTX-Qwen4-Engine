@@ -1167,6 +1167,21 @@ refreshed at `06fece2` under the SP+RK serving defaults (single-run; results
 long128k 2,604.3 @ctx262144 / 2,601.6 @ctx131072, long250k 2,230.6 tok/s; TTFT −4–11 % (long250k
 125.5→112.1 s). Decode mixed: short +2.7 %, long250k −1.3 % (≈ noise), long128k@ctx262144 −6.5 % —
 above the ±2–5 % single-run band; candidate causes are upstream's one-pass top-k / staging on the
-deep decode path or the SP geometry; re-run if it matters. Registration at bench: 681 slots
-@ctx262144, 739 @ctx131072 (the smaller KV reservation frees pool VRAM), ring 2 both. Merge commit
-and this record are not pushed/committed yet.
+deep decode path or the SP geometry — **retracted** by the same-session control below (see the isolation matrix). Registration at bench: 681 slots
+@ctx262144, 739 @ctx131072 (the smaller KV reservation frees pool VRAM), ring 2 both.
+
+**Pre-merge A/B + isolation matrix (attribution RETRACTED).** Same suite + env on a worktree build
+of `a2fdbe3` (our stack without upstream; results `7900xt-a2fdbe3-*premerge-*`, registration
+682/739): long128k@ctx262144 decode 215.0 vs the re-bench session's 200.1 — at first read this
+pointed at upstream `92cf572`. The same-session isolation matrix (results `7900xt-6fcf805-*-iso-*`)
+retracted it: a **default control on the merged binary reproduced pre-merge decode (216.5 vs
+215.0)**, and neither knob moved anything beyond noise — `TOPK_ONE=0` 212.8, `PF_STAGE=0` 212.8
+(vs control 216.5; −1.7 % ≈ band). The re-bench session's 200.1 was a low draw from an outlier
+session (its prefill 2,604 was a high draw; trunk_wait 11.6 ms vs 10.7 — internally consistent).
+Suspect 3 (fault-guard extension) is moot; no env gate needed. Pre-merge short decode 148.0 remains
+a contaminated run (ple_us 653 vs 65). **Meta-finding: identical binaries vary up to ~8 % decode /
+~5 % prefill across sessions on this box** — far beyond the README's ±2–5 % single-run disclaimer;
+the refreshed Table B's long128k@262144 row (200.1 / 2,604.3) is a mixed outlier draw. Staging's
+prefill effect is not reproducible either (re-bench +3.3 % vs iso ~0 % on long128k; PF_STAGE=0
+long250k 2,133 vs re-bench-post 2,231 is confounded by session). If table precision matters, re-run
+the suite in one session. Merge commit + record committed (`06fece2`, `6fcf805`), not pushed.

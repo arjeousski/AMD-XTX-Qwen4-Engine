@@ -34,7 +34,7 @@ Speed with a full context at the serving config (`--ctx 262144 --kv q8 --spec 2 
 | long128k (127,998 tokens) | 262144 | 681 slots (4 layers) | 2,604.3 tok/s | 200.1 tok/s | 49.2 s |
 | long250k (249,978 tokens) | 262144 | 681 slots (4 layers) | 2,230.6 tok/s | 193.8 tok/s | 112.1 s |
 
-Single-run numbers; decode varies ±2–5 % run-to-run on this box.
+Single-run numbers; decode varies ±2–5 % run-to-run on this box, and identical binaries have re-measured up to ~8 % (decode) / ~5 % (prefill) apart across sessions — treat each row as a single draw.
 
 ## Credits and licence
 

@@ -1,0 +1,31 @@
+{
+  "commit": "6fcf805",
+  "timestamp": "20261211-080330",
+  "url": "http://127.0.0.1:5805",
+  "results": [
+    {
+      "workload": "long128k",
+      "prompt_tokens": 127998,
+      "predicted_tokens": 512,
+      "prefill_tok_s": 2489.7,
+      "decode_tok_s": 212.77,
+      "ttft_s": 51.46,
+      "median_round_ms": 11.95,
+      "trunk_wait_us": 10859.1,
+      "ple_us": 23.9,
+      "wall_s": 58.15
+    },
+    {
+      "workload": "long250k",
+      "prompt_tokens": 249978,
+      "predicted_tokens": 512,
+      "prefill_tok_s": 2133.41,
+      "decode_tok_s": 209.84,
+      "ttft_s": 117.2,
+      "median_round_ms": 11.83,
+      "trunk_wait_us": 10670.8,
+      "ple_us": 42.5,
+      "wall_s": 119.66
+    }
+  ]
+}
