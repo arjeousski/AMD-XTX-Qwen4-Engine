@@ -225,11 +225,7 @@ impl Gpu {
     }
 
     /// Records into `rc`, submits, and spins until completion without allocating.
-    pub fn run_reusable(
-        &self,
-        rc: &ReusableCmd,
-        f: impl FnOnce(&mut Recorder<'_>),
-    ) -> Result<()> {
+    pub fn run_reusable(&self, rc: &ReusableCmd, f: impl FnOnce(&mut Recorder<'_>)) -> Result<()> {
         let t0 = std::time::Instant::now();
         let mut t_wait = t0;
         let mut waited = std::time::Duration::ZERO;
@@ -237,9 +233,7 @@ impl Gpu {
             self.device
                 .reset_command_buffer(rc.cb, vk::CommandBufferResetFlags::empty())
                 .ctx("vkResetCommandBuffer")?;
-            self.device
-                .reset_fences(&[rc.fence])
-                .ctx("vkResetFences")?;
+            self.device.reset_fences(&[rc.fence]).ctx("vkResetFences")?;
             self.device
                 .begin_command_buffer(
                     rc.cb,

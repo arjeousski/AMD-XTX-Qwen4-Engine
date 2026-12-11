@@ -181,8 +181,8 @@ impl<'g> Decoder<'g> {
             pf.img.as_ref().unwrap().record_embed(&mut r, n, a.res);
             r.barrier();
         }
-        // XT42 (`MOE_SEM_FINE=1`): finer ring-copy gating — see 7900xt_todo.md.
-        let fine = std::env::var("MOE_SEM_FINE").is_ok_and(|x| x == "1");
+        // XT42: finer ring-copy gating — default ON since 2026-12-11; `MOE_SEM_FINE=0` opts out.
+        let fine = !std::env::var("MOE_SEM_FINE").is_ok_and(|x| x == "0");
         let mut sp_idx = 0usize;
         for (il, l) in self.layers.iter().enumerate().take(n_layers) {
             if il == 1 {
@@ -308,9 +308,12 @@ impl<'g> Decoder<'g> {
                     )?;
                 }
             }
-            let final_comp = if fine { 2 * spilled.len() + 1 } else { spilled.len() + 1 };
-            self.gpu
-                .wait_semaphore(comp_sem, final_comp as u64)
+            let final_comp = if fine {
+                2 * spilled.len() + 1
+            } else {
+                spilled.len() + 1
+            };
+            self.gpu.wait_semaphore(comp_sem, final_comp as u64)
         })();
         if res.is_err() {
             self.gpu.wait_idle();
@@ -326,7 +329,7 @@ impl<'g> Decoder<'g> {
     /// gate; called by the generate loop between prefill and decoding.
     pub fn moe_preload(&mut self) -> Result<()> {
         if let Some(mc) = self.moe_cache.as_mut() {
-            mc.preload(&self.gpu)?;
+            mc.preload(self.gpu)?;
         }
         Ok(())
     }
@@ -449,12 +452,20 @@ impl<'g> Decoder<'g> {
             } else {
                 let rec = self.record_prefill(&pf, n, nr, pos, mtp);
                 let (rs, ck) = (trace::mono() - t_rec, self.gpu.clock());
-                (rec.and_then(|(cmd, res)| Ok((self.gpu.run(&cmd)?, res))), rs, ck)
+                (
+                    rec.and_then(|(cmd, res)| Ok((self.gpu.run(&cmd)?, res))),
+                    rs,
+                    ck,
+                )
             }
         } else {
             let rec = self.record_prefill(&pf, n, nr, pos, mtp);
             let (rs, ck) = (trace::mono() - t_rec, self.gpu.clock());
-            (rec.and_then(|(cmd, res)| Ok((self.gpu.run(&cmd)?, res))), rs, ck)
+            (
+                rec.and_then(|(cmd, res)| Ok((self.gpu.run(&cmd)?, res))),
+                rs,
+                ck,
+            )
         };
         self.pf = Some(pf);
         if trace::on() {

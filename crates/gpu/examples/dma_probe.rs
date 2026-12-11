@@ -10,7 +10,7 @@ use std::time::Instant;
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 
-fn median_ms(ts: &mut Vec<f64>) -> f64 {
+fn median_ms(ts: &mut [f64]) -> f64 {
     ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
     ts[ts.len() / 2]
 }
@@ -29,12 +29,17 @@ fn main() {
     }
     let bar_src = g.buffer(Heap::Bar, 256 * MIB);
     if let Ok(b) = &bar_src {
-        g.once(|r| r.fill(b, 0, 256 * MIB, 0xa5a5_5aa5)).expect("bar fill");
+        g.once(|r| r.fill(b, 0, 256 * MIB, 0xa5a5_5aa5))
+            .expect("bar fill");
     }
     println!(
         "host src: Heap::Host {:>3} MiB | bar src: {}",
         SRC / MIB,
-        if bar_src.is_ok() { "256 MiB" } else { "unavailable" }
+        if bar_src.is_ok() {
+            "256 MiB"
+        } else {
+            "unavailable"
+        }
     );
 
     let rc = g.reusable().expect("reusable");
@@ -102,7 +107,9 @@ fn main() {
     }
 
     // ---- coalescing simulation: a typical miss run in n copies ----
-    println!("\n== coalescing sim — 6 MiB total (typical ensure() miss run is ~5.8 MiB), Heap::Host -> Device ==");
+    println!(
+        "\n== coalescing sim — 6 MiB total (typical ensure() miss run is ~5.8 MiB), Heap::Host -> Device =="
+    );
     println!("n_copies\tcopy_KiB\tmedian_ms\tGB/s");
     let run_total = 6 * MIB;
     for &n in &[1usize, 2, 3, 4, 6, 8, 12, 16, 24, 32] {
@@ -120,7 +127,11 @@ fn main() {
             ts.push(t0.elapsed().as_secs_f64() * 1e3);
         }
         let m = median_ms(&mut ts);
-        println!("{n}\t{}\t{m:.3}\t{:.2}", sz / KIB, run_total as f64 / (m / 1e3) / 1e9);
+        println!(
+            "{n}\t{}\t{m:.3}\t{:.2}",
+            sz / KIB,
+            run_total as f64 / (m / 1e3) / 1e9
+        );
     }
 
     // ---- queue comparison: compute queue (run_reusable, ensure()'s path) vs dma_queue ----
@@ -153,7 +164,8 @@ fn main() {
             r.barrier();
             let c = r.finish().expect("finish");
             val += 1;
-            g.submit_async(&c, true, None, Some((sem, val))).expect("submit_async dma");
+            g.submit_async(&c, true, None, Some((sem, val)))
+                .expect("submit_async dma");
             g.wait_semaphore(sem, val).expect("wait_semaphore");
             ts_d.push(t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -166,7 +178,6 @@ fn main() {
         );
     }
     g.destroy_semaphore(sem);
-
 
     // ---- single-copy latency via once() (record + submit + fence included) ----
     println!("\n== single copy via once() (per-call overhead included) ==");

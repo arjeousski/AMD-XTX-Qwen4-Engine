@@ -165,7 +165,8 @@ pub fn plan_with_budget(model: &Model, bar: bool, device_budget: Option<u64>) ->
     }
     // Keep MTP block (blk.40) resident first; place broadest trunk layers next so the sparsest
     // layers (lowest unique expert count / highest LFU hit rate) spill to Host first.
-    const SPARSE_SPILL_ORDER: &[usize] = &[19, 24, 20, 15, 27, 16, 10, 31, 6, 28, 7, 32, 25, 33, 34];
+    const SPARSE_SPILL_ORDER: &[usize] =
+        &[19, 24, 20, 15, 27, 16, 10, 31, 6, 28, 7, 32, 25, 33, 34];
     group_order.sort_by_key(|&b| {
         if b == 40 {
             (0usize, 0usize, b)
@@ -328,7 +329,11 @@ fn load_planned(gpu: &Gpu, model: &Model, reserve: u64) -> Result<(DeviceWeights
         p = plan_with_budget(model, bar_ok, Some(max_dev));
         let host_bytes = p.bytes(Heap::Host);
         if host_bytes > 0 {
-            let host_tensors = p.placements.iter().filter(|pl| pl.heap == Heap::Host).count();
+            let host_tensors = p
+                .placements
+                .iter()
+                .filter(|pl| pl.heap == Heap::Host)
+                .count();
             eprintln!(
                 "weights: VRAM budget {:.2} GiB (free {:.2} GiB - reserve {:.2} GiB): device {:.2} GiB, host {:.2} GiB ({} MoE tensors)",
                 gpu::gib(max_dev),

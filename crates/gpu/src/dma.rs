@@ -1,8 +1,8 @@
 //! Per-subsystem DMA ledger (XT39): bytes and call counts of host<->device copies, categorised
 //! by the recorder's current category. Pure accounting — no behaviour change, always on.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
 

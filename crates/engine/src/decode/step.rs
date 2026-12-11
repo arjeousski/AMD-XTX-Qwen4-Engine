@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// XT compliance: factored out of `record_split`'s return type (clippy::type_complexity).
+type SplitOut<'g> = Result<(SplitCmds<'g>, Vec<(&'static str, usize)>, u64)>;
+
 impl<'g> Decoder<'g> {
     pub(super) fn rerecord(&mut self) -> Result<()> {
         self.cmd = None;
@@ -220,10 +223,7 @@ impl<'g> Decoder<'g> {
         Ok((r.finish()?, sec, s.res[cur]))
     }
 
-    pub(super) fn record_split(
-        &self,
-        quiet: bool,
-    ) -> Result<(SplitCmds<'g>, Vec<(&'static str, usize)>, u64)> {
+    pub(super) fn record_split(&self, quiet: bool) -> SplitOut<'g> {
         let mc = self.moe_cache.as_ref().unwrap();
         let (k, s) = (&self.k, &self.s);
         let step = self.step.addr;
@@ -332,13 +332,7 @@ impl<'g> Decoder<'g> {
                         k.moe.record_route_and_shared(
                             &mut r, &k.mv, &l.moe, &s.moe, s.mixed, 1, routed, shared,
                         );
-                        r.copy(
-                            &self.scratch.buffer,
-                            s.moe.ids - base,
-                            &mc.ids_bar,
-                            0,
-                            32,
-                        );
+                        r.copy(&self.scratch.buffer, s.moe.ids - base, &mc.ids_bar, 0, 32);
                         r.barrier_host();
                         chunks.push(r.finish()?);
                         split_layers.push(il);
@@ -414,7 +408,11 @@ impl<'g> Decoder<'g> {
         ))
     }
 
-    pub(super) fn run_split(&mut self, split: &SplitCmds<'g>, cols: usize) -> Result<Option<gpu::Timings>> {
+    pub(super) fn run_split(
+        &mut self,
+        split: &SplitCmds<'g>,
+        cols: usize,
+    ) -> Result<Option<gpu::Timings>> {
         let mut merged: Option<gpu::Timings> = None;
         let mut merge = |t: Option<gpu::Timings>| {
             if let Some(t) = t {
@@ -436,7 +434,10 @@ impl<'g> Decoder<'g> {
         let n_ids = cols * 8;
         for (i, &il) in split.layers.iter().enumerate() {
             let t1 = std::time::Instant::now();
-            self.moe_cache.as_mut().unwrap().ensure(self.gpu, il, n_ids)?;
+            self.moe_cache
+                .as_mut()
+                .unwrap()
+                .ensure(self.gpu, il, n_ids)?;
             if self.phases_on {
                 self.ph_ensure.push(1e6 * t1.elapsed().as_secs_f64());
             }

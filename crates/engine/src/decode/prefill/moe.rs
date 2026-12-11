@@ -107,10 +107,7 @@ impl<'g> Decoder<'g> {
         );
         let (kg, ku, kd) = match kernels {
             (Some(a), Some(b), Some(c))
-                if !pf.moe_mv
-                    && w.gate.stride != 0
-                    && w.up.stride != 0
-                    && w.down.stride != 0 =>
+                if !pf.moe_mv && w.gate.stride != 0 && w.up.stride != 0 && w.down.stride != 0 =>
             {
                 (a, b, c)
             }

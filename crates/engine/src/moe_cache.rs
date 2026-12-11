@@ -527,7 +527,7 @@ impl MoeCache {
                 n_miss_exp += 1;
                 let mut log = self.miss_ids.borrow_mut();
                 if log.len() < 512 {
-                    log.push((layer_idx as u8, e as u16));
+                    log.push((layer_idx as u8, e));
                 }
             }
         }
@@ -837,7 +837,11 @@ impl MoeCache {
         // <1 slot; `bytes_b` shrinks by the slack so the top end stays ≤ planes_start. Window A: the
         // sole caller passes off_a = 0 and `slot_dst`'s A branch ignores off_a, so no rounding applies
         // there — the assert documents that invariant.
-        debug_assert_eq!(off_a % self.slot_bytes, 0, "window A offset must be slot-aligned");
+        debug_assert_eq!(
+            off_a % self.slot_bytes,
+            0,
+            "window A offset must be slot-aligned"
+        );
         let off_b_up = off_b.next_multiple_of(self.slot_bytes);
         let bytes_b = bytes_b.saturating_sub(off_b_up - off_b);
         let off_b = off_b_up;
@@ -929,7 +933,7 @@ impl MoeCache {
         // XT30: the slot-layout ring spans exactly 256 pool slots per layer; that is at most one
         // 256 B pad larger than the matrix-major `layer_bytes` (256*x is always 256-aligned).
         let layer_bytes = if ring_keep() {
-            N_EXPERT as u64 * self.slot_bytes
+            N_EXPERT * self.slot_bytes
         } else {
             (N_EXPERT * cl.stride[0]).next_multiple_of(256)
                 + (N_EXPERT * cl.stride[1]).next_multiple_of(256)
@@ -961,7 +965,7 @@ impl MoeCache {
             // XT30: slot-layout ring — expert e of ring slot `slot` lives at pool slot
             // slot*256+e (gate@+0, up@+up_off, down@+down_off), so the decode slot stride
             // addresses all three matrices.
-            let base = self.pool.addr + (slot as u64) * (N_EXPERT as u64) * self.slot_bytes;
+            let base = self.pool.addr + (slot as u64) * N_EXPERT * self.slot_bytes;
             w.gate.addr = base;
             w.gate.stride = self.slot_bytes;
             w.up.addr = base + self.up_off;
@@ -990,7 +994,7 @@ impl MoeCache {
             // XT30: copy in decode slot layout — expert e of ring slot `slot` lands at pool slot
             // slot*256+e. 768 small copies per layer instead of 3 bulk ones; same bytes, same
             // dma/comp semaphore overlap.
-            let dst0 = (slot as u64) * (N_EXPERT as u64) * self.slot_bytes;
+            let dst0 = (slot as u64) * N_EXPERT * self.slot_bytes;
             let offs = [0u64, self.up_off, self.down_off];
             for e in 0..N_EXP {
                 for k in 0..3 {
@@ -1036,7 +1040,12 @@ impl MoeCache {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(N_LAYER);
-        let kept: Vec<usize> = self.spilled.iter().copied().filter(|&il| il < n_layers).collect();
+        let kept: Vec<usize> = self
+            .spilled
+            .iter()
+            .copied()
+            .filter(|&il| il < n_layers)
+            .collect();
         if ring_keep() && self.kv_planes_bytes == 0 && n_ring >= 1 && !kept.is_empty() {
             self.filled = 0;
             self.owner.fill((NONE, NONE));

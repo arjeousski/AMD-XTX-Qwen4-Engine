@@ -350,26 +350,27 @@ impl<'g> Decoder<'g> {
         // XT29: with the scratch-pool experiment on, the planes move to the prefill scratch tail and
         // the pool keeps its full slot count (`kv_planes_bytes = 0`). Feasibility: extension window
         // [0, res_off), residual region, and the planes at the tail must not overlap.
-        let scratch_pool = crate::moe_cache::scratch_pool() && {
-            let plan = Self::prefill_plan(ctx, prefill::pf_max());
-            let mut res_off = 0u64;
-            let mut res_sz = 0u64;
-            for (name, sz) in &plan.regions {
-                if name.contains("residual") {
-                    res_sz = *sz;
-                    break;
+        let scratch_pool = crate::moe_cache::scratch_pool()
+            && {
+                let plan = Self::prefill_plan(ctx, prefill::pf_max());
+                let mut res_off = 0u64;
+                let mut res_sz = 0u64;
+                for (name, sz) in &plan.regions {
+                    if name.contains("residual") {
+                        res_sz = *sz;
+                        break;
+                    }
+                    res_off += sz;
                 }
-                res_off += sz;
-            }
-            let ok = res_off + res_sz + kv_planes_total <= plan.bytes();
-            if !ok {
-                eprintln!(
-                    "MOE_SCRATCH_POOL: layout infeasible (res_off={res_off} res_sz={res_sz} planes={kv_planes_total} total={})",
-                    plan.bytes()
-                );
-            }
-            ok
-        };
+                let ok = res_off + res_sz + kv_planes_total <= plan.bytes();
+                if !ok {
+                    eprintln!(
+                        "MOE_SCRATCH_POOL: layout infeasible (res_off={res_off} res_sz={res_sz} planes={kv_planes_total} total={})",
+                        plan.bytes()
+                    );
+                }
+                ok
+            };
         let moe_cache = crate::moe_cache::MoeCache::new(
             gpu,
             w,

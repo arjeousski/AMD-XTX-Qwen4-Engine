@@ -145,16 +145,18 @@ impl Prefill {
         // XT28 experiment (`MOE_UNIFY_ARENA=1`): alias the scratch out of the MoeCache pool at a
         // fixed offset past the single ring slot, so decode-time slots can span the whole pool.
         let mut arena_alias = false;
-        let buf = match arena.filter(|_| {
-            crate::moe_cache::unify_arena() && crate::moe_cache::unify_alias()
-        }) {
+        let buf = match arena
+            .filter(|_| crate::moe_cache::unify_arena() && crate::moe_cache::unify_alias())
+        {
             Some(mc) => {
                 let (layer_bytes, _) = mc.prefill_ring_info();
                 if mc.pool_size() >= layer_bytes + bytes {
                     arena_alias = true;
                     mc.pool_buf().alias(layer_bytes, bytes)
                 } else {
-                    eprintln!("MOE_UNIFY_ARENA: pool too small for aliased scratch; falling back to a fresh buffer");
+                    eprintln!(
+                        "MOE_UNIFY_ARENA: pool too small for aliased scratch; falling back to a fresh buffer"
+                    );
                     gpu.buffer(Heap::Device, bytes)?
                 }
             }

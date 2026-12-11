@@ -20,9 +20,7 @@ fn print_ranking(counts: &[[u32; 256]; N_LAYER], limit: Option<usize>) {
     println!("Layer | Unique/256 | Top-64 % | Top-128 % | Top-192 %");
     println!("------+------------+----------+-----------+----------");
     for &(il, uniq, p64, p128, p192) in rows.iter().take(limit.unwrap_or(N_LAYER)) {
-        println!(
-            "L{il:02}   | {uniq:3}/256    |  {p64:5.1}%  |  {p128:5.1}%  |  {p192:5.1}%"
-        );
+        println!("L{il:02}   | {uniq:3}/256    |  {p64:5.1}%  |  {p128:5.1}%  |  {p192:5.1}%");
     }
 }
 
@@ -52,14 +50,12 @@ fn main() {
     let tok_lib = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     // Prompt sources: AMD_ENGINE_PROMPT_FILES (newline-separated paths) wins; then
     // AMD_ENGINE_PROMPTS (semicolon-separated inline text); else one technical default.
-    let jobs: Vec<(String, String)> = if let Some(list) = std::env::var("AMD_ENGINE_PROMPT_FILES").ok()
-    {
+    let jobs: Vec<(String, String)> = if let Ok(list) = std::env::var("AMD_ENGINE_PROMPT_FILES") {
         list.lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| {
                 let p = l.trim().to_string();
-                let text =
-                    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {p}: {e}"));
+                let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {p}: {e}"));
                 let name = std::path::Path::new(&p)
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -67,7 +63,7 @@ fn main() {
                 (name, text)
             })
             .collect()
-    } else if let Some(p) = std::env::var("AMD_ENGINE_PROMPTS").ok() {
+    } else if let Ok(p) = std::env::var("AMD_ENGINE_PROMPTS") {
         p.split(';')
             .filter(|s| !s.trim().is_empty())
             .enumerate()
@@ -124,7 +120,10 @@ fn main() {
             seq.push(cur);
             pos += 1;
         }
-        println!("== {name} (job {pi}: {} tok in, {n_tokens} gen) ==", ids.len());
+        println!(
+            "== {name} (job {pi}: {} tok in, {n_tokens} gen) ==",
+            ids.len()
+        );
         print_ranking(&counts, None);
     }
 

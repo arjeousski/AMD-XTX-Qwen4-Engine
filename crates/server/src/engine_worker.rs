@@ -172,7 +172,8 @@ fn serve(
     } else {
         0
     };
-    let kv_bytes = engine::attn::AttnCache::bytes_hot(opt.ctx, opt.kv_q8, hot) * 11 + slot_head_bytes;
+    let kv_bytes =
+        engine::attn::AttnCache::bytes_hot(opt.ctx, opt.kv_q8, hot) * 11 + slot_head_bytes;
     let pf_bytes = Decoder::prefill_plan_bytes(opt.ctx);
     // XT29 C/E experiment: MOE_TARGET_MIB raises the MoeCache target feeding dyn_reserve. With
     // KV_HOT shrunk, raising it by the freed bytes keeps the reserve (and the spill set) constant
@@ -346,7 +347,11 @@ fn serve(
         let cells = tower::cells(&req.images, &rows);
         let mc_before = dec.moe_cache_stats();
         let dma_ledger_on = gpu::dma_enabled(); // XT39: DMA_LEDGER=0 disables
-        let dma0 = if dma_ledger_on { gpu::dma_snapshot() } else { [(0, 0); 4] };
+        let dma0 = if dma_ledger_on {
+            gpu::dma_snapshot()
+        } else {
+            [(0, 0); 4]
+        };
         if let Some(t) = opt.turn_start {
             let at = req.prompt.iter().enumerate().filter(|e| *e.1 == t).nth(1);
             session.set_header(at.map_or(0, |e| e.0));
@@ -435,7 +440,13 @@ fn serve(
             for (i, n) in ["kv", "prefill", "moe", "other"].iter().enumerate() {
                 let b = dma1[i].0.saturating_sub(dma0[i].0);
                 let c = dma1[i].1.saturating_sub(dma0[i].1);
-                let _ = write!(parts, " {} {:.1} MiB/{}", n, b as f64 / (1024.0 * 1024.0), c);
+                let _ = write!(
+                    parts,
+                    " {} {:.1} MiB/{}",
+                    n,
+                    b as f64 / (1024.0 * 1024.0),
+                    c
+                );
             }
             eprintln!("dma ledger:{parts}");
         }
