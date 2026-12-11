@@ -73,6 +73,13 @@ High-level log of every XT probe; detail and method notes live in the entries be
   720→950 slots cut misses at every depth ≥40k (warm repeats → 0) but decode stayed flat at
   250k while prefill fell −9.8…−12.5 % (TTFT +14 % at 250k, non-overlapping ranges). Serving
   unchanged (`KV_HOT` unset → 65536). See XT51.
+- **XT52** async checkpoint drain + interval knob (2026-12-11): **measured — A positive, adopted
+  as serving flag; B parked.** 3-arm matrix (126 records, `levels-ten-20261211-131840`): `CKPT_EVERY=4096`
+  cuts ckpt_ms −40 % and TTFT −0.3…−0.6 s on session-path cells, misses neutral; `CKPT_ASYNC=1`
+  (staging + dma_queue drain) cuts ckpt host time −42 % but wall TTFT flat, and costs the pool
+  −38 slots (misses +5…+34 % at depth). Cold cells identical in all arms (`ckpt_every=0` there).
+  Root-caused en route: `Commands::drop` frees in-flight command buffers → device lost; the fix
+  holds the cb until the fence proves landing. See XT52.
 - **XT48** GEMM form landscape sweep (2026-12-11, closes XT35 item 6): **measured — flat, no
   autotuning**. Zero-build env sweep of the F15 form space on cold p-deep (one config per load):
   all seven single-axis variants (wm2/4/8, ahead4/8, xrows1, expw1) are −0.3…−0.6 % vs default and
@@ -1953,7 +1960,7 @@ audit), `bench/workloads/long512k.txt`, `long1m.txt`, `bench/bench_levels.py`
   shape is keeping the 64K ring while growing the pool from elsewhere (the zero-sum 20 GiB card
   has no free capacity; XT4 already established this).
 
-### XT52 — async checkpoint drain via device staging (2026-12-11, **candidate**)
+### XT52 — async checkpoint drain via device staging (2026-12-11, **measured — A positive / adoption pending; B parked**)
 
 - **Problem**: checkpoints are synchronous. `Decoder::checkpoint`
   (`crates/engine/src/decode/ckpt.rs:159`) copies the 66 MiB slot (GDN states +
@@ -1993,3 +2000,92 @@ audit), `bench/workloads/long512k.txt`, `long1m.txt`, `bench/bench_levels.py`
   signal bookkeeping on `Slot`), `crates/gpu/src/exec.rs` (`submit_async`,
   timeline semaphores — reuse the XT42 pattern), `crates/engine/src/spec/generate.rs`
   (`CKPT_EVERY` knob if taken).
+- **Verdict (2026-12-11, both routes built and measured)**: **Route A (`CKPT_EVERY` env knob) —
+  positive, adoption candidate. Route B (`CKPT_ASYNC=1` staging drain) — parked: host time
+  improves, wall time does not.** Evidence: 3-arm level matrix (126 records,
+  `levels-ten-20261211-131840`, control vs ckpt4096 vs ckptasync) + p-deep canaries (both arms
+  TEXT IDENTICAL incl. a resume request, vs old-binary controls). Identity proxies: 0 mismatches
+  across every (workload, protocol, session) group. Two corrections to the design text above:
+  checkpoints actually fire at prefill chunk boundaries (effective interval ≈ 2,048 tokens, not
+  1,024; p-deep took 40 drains), and p-deep `ckpt_ms` measured 766 ms, not 588.
+  - **Cold cells are identical across all three arms** (prefill ±0.2 %, TTFT ±0.1 %): cold
+    requests run with `ckpt_every=0` (`engine_worker.rs` — no resumable checkpoints), so neither
+    knob fires there. Both knobs only bite on session-path (`cache_prompt=true`) requests.
+  - **A**: ckpt_ms sums 5,028→3,011 ms (−40 %; count halved 358→204). Session-path warm-top
+    cells: ckpt_ms −47…−60 % **and TTFT −0.3…−0.6 s on all four deep workloads** (250k
+    64.5→63.9 s, 128k 35.4→34.9, 80k 23.5→23.1, 40k 15.3→15.0) — magnitudes match the
+    ckpt_ms deltas. Misses identical to control everywhere; no resume regression observed
+    (cached_tokens unchanged, prefill rate +1 %). Mechanism: fewer 63 MiB D2H copies serialized
+    on the compute queue — the host spin itself is pipeline-hidden at depth.
+  - **B**: ckpt_ms sums −42 % at unchanged checkpoint count — but TTFT flat on every session-path
+    cell (250k 64.5→64.6 s). Moving the D2H to dma_queue adds a D2D snapshot on the compute
+    queue, so GPU-side serialization barely changes and the wall win A gets does not materialize.
+    Costs: the 63.1 MiB staging is allocated before pool sizing → the pool permanently loses 38
+    slots (720→682); misses +5…+34 % at depth (long40k cold 314→421; time-hidden in prefill
+    via ring overlap, but short/warm repeats go 0→51 misses, +1 ms TTFT); decode flat. The canary
+    −3.7 % prompt_ms was a slow-control artifact (both arms beat it equally).
+  - **Root cause found en route (artifact for future async work)**: the first B build died with
+    `device lost … WRITE_INVALID` on the very first drain. `Commands::drop` frees its command
+    buffer back to the pool (`crates/gpu/src/record.rs:256`), and the drain’s `cmds` was dropped
+    right after `submit_async` — while the GPU still read it. Fix: hold the submitted cb in
+    `Decoder::ckpt_cmds`; the next checkpoint’s fence (`wait_semaphore` on the previous signal)
+    proves it landed, and the `ckpt_cmds = Some(cmds)` assignment then drops it safely. XT42 was
+    immune only by accident of holding chunks in a Vec until its waits complete.
+  - **Disposition at measurement time**: both knobs default-off; main ran `132e8d3d` with gates
+    off = identical behavior, health OK. B stays behind `CKPT_ASYNC=1` for reference.
+  - **A adopted as a serving flag (2026-12-11)**: `CKPT_EVERY=4096` added to the main
+    `amd-engine` yaml env (line ~977; backup `llama-swap.yaml.bak-xt52`; the code default stays
+    1024 — flag-only, reversible without a rebuild). Verified live: watcher reload, pid environ
+    shows the flag, p-deep canary through :8080 with cache_prompt=true gives ckpt_n 40→22 and
+    ckpt_ms 766→353 (−54 %), prompt_ms 27.3 s ≈ the matrix A arm. The win is ~0.3–0.6 s TTFT
+    on every session-path request; the documented risk stands: coarser resume granularity (up to
+    +3,072 re-prefill tokens on a mid-gap divergence — not stressed by the matrix; canary resume
+    clean). The quick-window findings above (2048 = no-op; combo ≈ A on wall with B’s cache
+    cost) confirm A alone is the right serving shape. Note: `bench_levels.py` inherits the main
+    yaml env for its spawned servers (`load_swap_serving`), so every future arm — control
+    included — runs with `CKPT_EVERY=4096`; the pre-adoption matrices (131840, 140706) used
+    the 1024 default and are not directly comparable as controls.
+- **Measured prefill/decode (tok/s medians, `levels-ten-20261211-131840`)**:
+  - Cold (n=6 short, n=2 depth) — identical across arms within noise (B’s extra misses hide
+    under ring overlap):
+
+    | workload | control p/d | A p/d | B p/d |
+    |---|---|---|---|
+    | short | 3,278 / 208.9 | 3,277 / 197.9 | 3,281 / 208.3 |
+    | long40k | 2,902 / 224.3 | 2,896 / 228.6 | 2,908 / 225.1 |
+    | long80k | 2,892 / 218.6 | 2,893 / 207.4 | 2,886 / 208.4 |
+    | long128k | 2,651 / 220.8 | 2,656 / 225.4 | 2,651 / 217.6 |
+    | long250k | 2,254 / 204.5 | 2,254 / 203.3 | 2,254 / 202.5 |
+
+  - Warm medians (n=6; long250k n=4) — flat; medians are dominated by cache-hit repeats:
+
+    | workload | control p/d | A p/d | B p/d |
+    |---|---|---|---|
+    | short | 106.5 / 209.1 | 106.4 / 209.6 | 106.5 / 202.9 |
+    | long40k | 104.9 / 223.2 | 104.9 / 228.3 | 104.1 / 227.0 |
+    | long80k | 104.1 / 216.0 | 104.1 / 213.4 | 103.8 / 212.8 |
+    | long128k | 101.3 / 225.0 | 100.6 / 224.1 | 101.8 / 224.0 |
+    | long250k | 1,002 / 204.9 | 1,009 / 209.9 | 1,002 / 210.2 |
+
+  - Warm session-path top record (the cell the knobs bite) — prefill / ckpt_ms / TTFT:
+
+    | workload | control | A (ckpt4096) | B (ckptasync) |
+    |---|---|---|---|
+    | short | 2,330 / 21 / 0.9 s | 2,372 / 21 / 0.8 s | 2,408 / 10 / 0.8 s |
+    | long40k | 2,774 / 356 / 15.3 s | 2,825 / 189 / 15.0 s | 2,791 / 210 / 15.2 s |
+    | long80k | 2,784 / 510 / 23.5 s | 2,824 / 271 / 23.1 s | 2,792 / 321 / 23.4 s |
+    | long128k | 2,461 / 703 / 35.4 s | 2,498 / 362 / 34.9 s | 2,473 / 419 / 35.2 s |
+    | long250k | 1,907 / 794 / 64.5 s | 1,927 / 319 / 63.9 s | 1,906 / 466 / 64.6 s |
+- **Quick warm window (2026-12-11, `levels-ten-20261211-140706`, 110 records)** — A+B combo and
+  interval 2048 probed warm-only on the deep ladder (5 arms × 4 workloads × 2 sessions):
+  - **`CKPT_EVERY=2048` is a confirmed no-op**: ckpt_n sums identical to control (94/128/50/72),
+    ckpt_ms and TTFT within noise. `plan.due()` is evaluated at prefill chunk boundaries
+    (`PF_MAX_TOK=2048`), so 1024 and 2048 fire on the same chunks; the next real step is ~3072+
+    (every second chunk) and 4096 is that step.
+  - **combo (A+B)**: TTFT ≈ A on every cell (250k 63.7 s vs A 63.8 vs control 64.6) with the
+    lowest ckpt_ms sums of all arms (250k: 337 vs A 694 vs control 1,676 ms) — but it inherits
+    B’s pool cost (misses +8…+26 % at depth; warm repeats ~2× control). The wall-clock lever is
+    the number of 63 MiB copies serialized on the compute queue, not host time: async alone
+    recovers no wall time (re-confirmed here), fewer copies does. **A alone dominates combo for
+    serving** — same TTFT win without B’s cache cost.
+  - Identity proxies: 0 mismatches across all (workload, session) groups; decode flat in all arms.
