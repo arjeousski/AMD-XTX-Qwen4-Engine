@@ -80,6 +80,13 @@ High-level log of every XT probe; detail and method notes live in the entries be
   −38 slots (misses +5…+34 % at depth). Cold cells identical in all arms (`ckpt_every=0` there).
   Root-caused en route: `Commands::drop` frees in-flight command buffers → device lost; the fix
   holds the cb until the fence proves landing. See XT52.
+- **Code review** (2026-12-11, branch @ `bd91fcb`): full XT surface reviewed (29 code files, ~5.5k
+  added lines) — **3 findings fixed** (F1 ckpt submit-fail counter rollback; F2 final drain fence
+  in `Decoder::destroy`; F4 startup-knob parse panics → graceful fallback), 4 documented no-action
+  (F3 parked-slot trim timing invariant, F5 debug-only assert, F6 exit-time semaphore leak, F7
+  parked-experiment code). Tests re-run: **111 passed / 3 pre-existing** reference-parity failures
+  (unchanged vs XT49). New binary `60ff35a1` serving; canary TEXT IDENTICAL + fenced teardown clean.
+  See the Code Review section.
 - **XT48** GEMM form landscape sweep (2026-12-11, closes XT35 item 6): **measured — flat, no
   autotuning**. Zero-build env sweep of the F15 form space on cold p-deep (one config per load):
   all seven single-axis variants (wm2/4/8, ahead4/8, xrows1, expw1) are −0.3…−0.6 % vs default and
@@ -2045,6 +2052,56 @@ audit), `bench/workloads/long512k.txt`, `long1m.txt`, `bench/bench_levels.py`
     yaml env for its spawned servers (`load_swap_serving`), so every future arm — control
     included — runs with `CKPT_EVERY=4096`; the pre-adoption matrices (131840, 140706) used
     the 1024 default and are not directly comparable as controls.
+
+### Code review — XT branch @ `bd91fcb` (2026-12-11)
+
+Full review of the XT code surface vs upstream: 29 files / ~5.5k added lines (moe_cache.rs +1150,
+prefill/run.rs +372, step.rs +296, window.rs +273, weights.rs +234, kernels +364, exec.rs +186,
+engine_worker.rs +160, decode/build.rs +145, …). Method: diff-guided hazard sweep (added
+eprintln/println, added unwrap/expect, every `submit_async` user, every env-knob parse, both
+teardown paths) plus targeted reads of the highest-risk regions.
+
+**Fixed 2026-12-11 (binary `60ff35a1`, saved `~/xt-probes/bin-reviewfixes`)**:
+- **F1** (`decode/ckpt.rs`): `ckpt_drain_val` was incremented before `submit_async` with no
+  rollback on failure — a failed submit left the counter ahead of the signaled state and the next
+  checkpoint’s fence would wait forever for a signal that never arrives. The Err branch now
+  decrements.
+- **F2** (`decode.rs` `Decoder::destroy`): teardown freed slot buffers and staging and dropped
+  `ckpt_cmds` without proving in-flight drains landed — the XT52 `Commands::drop` hazard class on
+  the shutdown/abort path. `destroy` now fences (`wait_semaphore(sem, ckpt_drain_val)`) first.
+- **F4** (`spec/session.rs`, `moe_cache.rs`): `PARK_BUDGET_GIB` and `MOE_SLOTS_MAX` used
+  `.parse().expect(...)` — malformed env values panicked at startup (llama-swap
+  `Restart=on-failure` would crash-loop on a typo). Both now degrade gracefully like the other
+  ~60 knobs; the deliberate `(1..=64)` range assert on PARK_BUDGET_GIB stays.
+
+**Documented, no action**:
+- **F3** (`decode/ckpt/park.rs` `trim_free_slots`): frees over-capacity parked host buffers with no
+  drain fence — safe only via the timing invariant that parking/eviction happens at request
+  boundaries while drains land in ~8 ms. Read paths (`restore*`) do fence; discard paths rely on
+  the invariant.
+- **F5** (`moe_cache.rs` `reset_after_prefill`): `debug_assert!(n_reg * N_EXP <= n_slots_max)` is
+  debug-only; a release violation would panic on owner indexing instead of falling back to the wipe
+  (unreachable at current geometry: n_reg ≤ ring 2 → 512 ≤ 720).
+- **F6**: `ckpt_sem` has no Drop and is never destroyed (unlike run.rs’s explicit
+  `destroy_semaphore`) — leaks until process exit, harmless.
+- **F7**: parked-experiment code inventory (`MOE_UNIFY_ARENA/ALIAS` + its two gated eprintlns,
+  `MOE_PRELOAD`, `MOE_ZFILL`, `MOE_SLOTS_MAX`) — all default-off; kept as parked artifacts.
+
+**Clean**: no debug leftovers (every added print is gated or an intentional one-shot ops marker);
+all three `submit_async` users hold command buffers until fence-proven landing (run.rs’s final
+`comp_sem` wait transitively proves the DMA chunks via timeline monotonicity; its error path does
+`wait_idle()` before destroying semaphores); knob hygiene (default-ON opt-outs use explicit
+`=="0"`); `slot_dst`/`attach` bounded + idempotent with the ≥32-slot guard; staging alloc honest
+(allocated before pool sizing) and graceful on failure; teardown order correct
+(`sess.destroy` → `dec.destroy`).
+
+**Verification**: rustfmt + clippy `--workspace --all-targets -D warnings` clean; lint-lines
+re-frozen (decode.rs 453, moe_cache.rs 1153); `cargo test --workspace --no-fail-fast`: **111
+passed / 3 failed — the same pre-existing reference-parity failures as XT49**
+(`tensors_match_dump`, `every_tensor_type_bit_exact`, `reference_matches_llama_cpp_cpu`). Serving
+canary on `60ff35a1`: p-deep TEXT IDENTICAL (79 chars, same head), ckpt_n 21 / ckpt_ms 376 ≈ the
+adoption numbers; a second unload exercised the new F2 fence — clean teardown, VRAM freed, reload
++ health OK.
 - **Measured prefill/decode (tok/s medians, `levels-ten-20261211-131840`)**:
   - Cold (n=6 short, n=2 depth) — identical across arms within noise (B’s extra misses hide
     under ring overlap):
