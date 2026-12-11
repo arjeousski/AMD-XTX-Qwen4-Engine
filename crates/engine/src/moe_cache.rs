@@ -168,6 +168,11 @@ pub struct MoeCache {
     ext_b_off: u64,
     ext_b_base: u64,
     ext_b_n: usize,
+    /// XT37 (default ON): window C — the residual region `[res_off, res_off+res_sz)`, dead
+    /// after the round-1 `HSrc::Chunk` handoff. Highest slot indices; see `attach`.
+    ext_c_off: u64,
+    ext_c_base: u64,
+    ext_c_n: usize,
     /// XT30: one-shot guard for the ring-keep registration log line.
     ring_keep_logged: bool,
     /// XT31 (`MOE_PRELOAD=1`): accumulator of harvested prefill routing ids — one `pf_max()*8`
@@ -349,6 +354,9 @@ impl MoeCache {
             ext_b_off: 0,
             ext_b_base: 0,
             ext_b_n: 0,
+            ext_c_off: 0,
+            ext_c_base: 0,
+            ext_c_n: 0,
             ring_keep_logged: false,
             ids_acc,
             ids_acc_stride: ids_acc_stride(),
@@ -802,10 +810,15 @@ impl MoeCache {
             if (k as usize) < self.ext_a_n {
                 let off = k * self.slot_bytes;
                 (ext, off, self.ext_base + off)
-            } else {
+            } else if (k as usize) < self.ext_a_n + self.ext_b_n {
                 let k2 = k - self.ext_a_n as u64;
                 let off = self.ext_b_off + k2 * self.slot_bytes;
                 (ext, off, self.ext_b_base + k2 * self.slot_bytes)
+            } else {
+                // XT37 window C: residual region; reached only after pool+A+B fill.
+                let k3 = k - (self.ext_a_n + self.ext_b_n) as u64;
+                let off = self.ext_c_off + k3 * self.slot_bytes;
+                (ext, off, self.ext_c_base + k3 * self.slot_bytes)
             }
         }
     }
@@ -820,6 +833,13 @@ impl MoeCache {
     /// clobbered. No-op when already attached or when the two ranges fit fewer than 32 slots. If
     /// the build-time feasibility check failed (planes stayed in the pool tail), `set_kv_active`
     /// still shrinks to `n_slots_deep`, which excludes the extension — safe, just silently lossy.
+    /// XT37 (default ON since 2026-12-11; opt out with `MOE_EXT_C=0`): activate window C — the residual region as extension
+    /// slots. Route (a) fill-order safety; hardening route (b) (explicit handoff copy) in
+    /// 7900xt_todo.md XT37 (documented hardening path; adoption verified empirically).
+    fn ext_c_on() -> bool {
+        !std::env::var("MOE_EXT_C").is_ok_and(|x| x == "0")
+    }
+
     pub(crate) fn attach(
         &mut self,
         buf: &Buffer,
@@ -847,10 +867,20 @@ impl MoeCache {
         let off_b = off_b_up;
         let na = (bytes_a / self.slot_bytes) as usize;
         let nb = (bytes_b / self.slot_bytes) as usize;
-        if na + nb < 32 {
+        // XT37 (default ON): window C = the residual region itself, `[off_a+bytes_a, off_b)`
+        // — the gap between A and B. Dead during decode after the round-1 `HSrc::Chunk`
+        // handoff, while C indices are only reached after pool+A+B fill (sequential allocator):
+        // route (a) fill-order safety. `invalidate_extra` covers C for free.
+        let off_c = off_a + bytes_a;
+        let nc = if Self::ext_c_on() {
+            (off_b.saturating_sub(off_c) / self.slot_bytes) as usize
+        } else {
+            0
+        };
+        if na + nb + nc < 32 {
             return;
         }
-        let extra = na + nb;
+        let extra = na + nb + nc;
         self.owner.resize(self.n_slots_max + extra, (NONE, NONE));
         self.last_used.resize(self.n_slots_max + extra, 0);
         self.ext_buf = Some(buf.buf);
@@ -859,6 +889,9 @@ impl MoeCache {
         self.ext_b_off = off_b;
         self.ext_b_base = buf.addr + off_b;
         self.ext_b_n = nb;
+        self.ext_c_off = off_c;
+        self.ext_c_base = buf.addr + off_c;
+        self.ext_c_n = nc;
         self.ext_n_pool = self.n_slots_max;
         self.n_slots_max += extra;
         self.n_slots = self.n_slots_max;
@@ -874,6 +907,14 @@ impl MoeCache {
             self.n_slots_max,
             self.prefill_ring_info().1
         );
+        if nc > 0 {
+            eprintln!(
+                "MOE_EXT_C: +{} slots ({:.1} MiB @ 0x{:x}) — residual region as window C (fill-order gated: reached only after pool+A+B; invalidated at prefill entry)",
+                nc,
+                (nc as u64 * self.slot_bytes) as f64 / (1024.0 * 1024.0),
+                self.ext_c_base
+            );
+        }
     }
 
     pub(crate) fn ext_attached(&self) -> bool {

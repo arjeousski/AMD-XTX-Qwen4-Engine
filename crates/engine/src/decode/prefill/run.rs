@@ -569,7 +569,9 @@ impl<'g> Decoder<'g> {
     /// and deep-KV plane home. The leading window `[0, res_off)` hosts extension slots — the xn /
     /// partials working regions are idle between prefills, and the vision tower already treats the
     /// whole scratch as borrowable; the scratch tail hosts the KV slot planes; the residual region
-    /// stays reserved because the `HSrc::Chunk` rows in it are read by `draft()` during decode.
+    /// stays reserved because the `HSrc::Chunk` rows in it are read by `draft()` during decode —
+    /// except under XT37 (default ON; opt out with `MOE_EXT_C=0`), where it becomes extension window C (fill-order
+    /// safety: C indices are reached only after pool+A+B, long after the round-1 handoff).
     fn attach_scratch_pool(&mut self, pf: &Prefill) -> Result<()> {
         if !crate::moe_cache::scratch_pool() {
             return Ok(());
