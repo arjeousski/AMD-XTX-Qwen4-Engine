@@ -93,6 +93,11 @@ High-level log of every XT probe; detail and method notes live in the entries be
   `CKPT_EVERY` override re-homed into upstream’s `session_for`. Tests **144/3** (same pre-existing
   trio, +33 new upstream tests green); serving canary TEXT IDENTICAL on `0376f0ce`. See the merge
   section.
+- **KV comparison re-measured + knobs/env reference** (2026-12-11): the 65536-context
+  `--kv f16` vs `q8` table re-run under today's serving env — q8's KV saving buys back two
+  spill layers ([19,20,24] vs [15,19,20,24,27]), the ring geometry flips with it (q8@64K runs
+  ring 1), f16 prefill is ~18 % faster there, decode ties, hit rates ~95 % both (old era
+  40.5/65 %). Full knobs/env reference added to `7900xt.md`. See the KV/knobs section.
 - **XT48** GEMM form landscape sweep (2026-12-11, closes XT35 item 6): **measured — flat, no
   autotuning**. Zero-build env sweep of the F15 form space on cold p-deep (one config per load):
   all seven single-axis variants (wm2/4/8, ahead4/8, xrows1, expw1) are −0.3…−0.6 % vs default and
@@ -2221,3 +2226,32 @@ Deleted untracked raw bench artifacts from `bench/results/`, keeping only summar
 - **XT52 scanary/repro logs** (`levels-*scanary*`, `levels-*srepro*`, deleted): raw stderr
   captures from the XT52 device-lost root-cause and canary runs; their verdicts are already
   recorded in the XT52 sections above (the `Commands`-drop lifetime rule, Route A adoption).
+
+### KV comparison re-measure + knobs/env reference (2026-12-11)
+
+Re-measured the `7900xt.md` 65536-context KV-format comparison under today's serving env
+(standalone `--ctx 65536 --spec 2 --mmproj` servers at tip `2314e93` / binary `0376f0ce`,
+varying only `--kv`; short workload 1,923 tokens temp 0.6, 2 passes each; main unloaded for
+the window and restored healthy afterwards):
+
+- **f16**: KV 1,452 MiB (1,320 + 132 MTP), spill [15, 19, 20, 24, 27], 772 slots / 1,191 MiB,
+  ring 2, 94.9 % hit; prefill 3,456.8 / 3,484.5 (median 3,470.7 tok/s), decode 196.5 / 203.2,
+  round 10.20 ms.
+- **q8**: KV 792 MiB (720 + 72 MTP), spill [19, 20, 24], 667 slots / 1,020 MiB, ring 1, 94.7 %
+  hit; prefill 2,940.6 / 2,921.6 (median 2,931.1 tok/s), decode 193.8 / 210.6, round 10.38 /
+  10.11 ms.
+- Findings: the dynamic reserve turns q8's 600 MiB KV saving into two fewer spilled layers at
+  this ctx; the ring flip (f16 ring 2 vs q8 ring 1 — serving's 262144 ctx runs q8 with ring 2)
+  explains f16's ~18 % faster prefill despite its extra spills; decode is a tie (warm pass
+  favours q8's smaller spill set); hit rates ~95 % both vs the 40.5 %/65 % pre-ring-keep era;
+  KV totals identical to the old table (format code untouched by any merge); mmproj still
+  streams with 0 of 850 MiB on card, using 417 of the scratch's 419 MiB. `DEVICE_KEEP` is a
+  compile-time const (64 MiB), not an env knob — the old table listed it as one.
+- Raw results: `bench/results/7900xt-2314e93-*-kv64k-*` (8 files, committed with this record).
+- Also added the **knobs/env reference** to `7900xt.md`: serving-critical knobs (`PF_MAX_TOK`,
+  `PF_F16`, `PF_ATTN_WMMA`, `PARK_BUDGET_GIB`, `MOE_SCRATCH_POOL`, `MOE_RING_KEEP`,
+  `CKPT_EVERY`, `MOE_TARGET_MIB`), default-ON paths (`MOE_EXT_C`, `MOE_SEM_FINE`,
+  `DMA_LEDGER`), parked experiments (`MOE_PRELOAD*`, `CKPT_ASYNC`, `MOE_UNIFY_*`) and
+  rejected/diagnostic knobs (`KV_HOT`, `KV_SLOTS`, `MOE_SLOTS_MAX`, `MOE_SPILL_FORCE`,
+  `PF_TRACE`), each with default, semantics and measured verdict, plus the serving CLI flags.
+  The README technical-detail pointer was updated to match.

@@ -26,7 +26,7 @@ What was added, at a glance:
 - **Host PLE prefetch** and an opt-in chunked WMMA GDN path.
 - **Hybrid n-gram model layout** — the served UD-IQ4_XS file carries its 11.5 GB per-layer token-embedding (PLE) table in BF16 instead of IQ4_NL; the tensor census accepts both stock and hybrid layouts, so this branch loads a file stock builds refuse.
 
-Technical detail — the file-level changes, the VRAM/host layout diagram and the 65536-context KV-format comparison — lives in **[7900xt.md](7900xt.md)**.
+Technical detail — the file-level changes, the VRAM/host layout diagram, the 65536-context KV-format comparison and the knobs/env reference — live in **[7900xt.md](7900xt.md)**.
 
 Speed with a full context at the serving config (`--ctx 262144 --kv q8 --spec 2 --mmproj`, plus llama-swap's env `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1 MOE_SCRATCH_POOL=1 MOE_RING_KEEP=1 PARK_BUDGET_GIB=10 CKPT_EVERY=4096` — a bare start silently runs 1024-token chunks and is ~3.2× slower at depth; `bench/workloads/long128k.txt` and `long250k.txt`, 512 generated tokens (short: 200), `top_p=0.95, top_k=20, seed=1, cache_prompt=false`, `temp=1.0` (short: 0.6); medians of 2 interleaved cold sessions with `bench/bench_levels.py` (`ten` profile, control variant) at the current tip on 2026-12-11, including window C and fine ring gating (both default-ON) — results in `bench/results/levels-ten-20261211-131840.{md,jsonl}`):
 
