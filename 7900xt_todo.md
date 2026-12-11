@@ -45,6 +45,21 @@ High-level log of every XT probe; detail and method notes live in the entries be
 - **XT39** per-subsystem DMA ledger (2026-12-11): always-on `gpu/src/dma.rs` accounting splits host↔device copies into kv/prefill/moe/other (PCIe-only filter in `copy()`; `copy_raw` unconditional); engine_worker prints a per-request `dma ledger:` line. First numbers (SP+RK, ctx 262144): sanity moe 354.2 MiB == old stat exactly (validation); **p-deep 79K: moe 66.8 GiB vs the old 271 MiB stat — ring-ahead re-streams each spill layer's full 256-expert set per chunk (~250× the ensure-only metric)**; kv 900 MiB (host overflow); prefill 0 (all intra-card); p-250k: moe 200.6 GiB, kv 2.9 GiB. See XT39.
 - **Level-matrix baseline** (`bench/bench_levels.py`, 2026-12-11): first full `ten`-profile run at the flagged XT39 build (control = SP+RK serving config, ctx 262144, 2 interleaved sessions, cold+warm × 5 workloads, 42 records; results `bench/results/levels-ten-20261211-084217.{md,jsonl}`, untracked). Cross-session drift ≤0.3 % (long250k cold prefill 2135..2142) — the respawn/interleave/warmup-discard method tames the ±5–8 % band from XT38. Ledger buckets cross-validate the XT39 probe (p-250k: moe 205,166 vs 205,418 MiB; kv 2,852 vs 2,857). Shallow regime (long40k): cold 2,705 prefill / 221.8 decode, warm decode 231.7 = fastest in matrix; ring re-streaming still moves 35.6 GiB there. See the baseline section.
 - **XT40** ring re-stream skip (2026-12-11): **rejected — structurally blocked**. Code-verified: the `n_ring=2` ping-pong with 4 spill layers forces all 4 full-set copies every chunk (buf0 cycles L15→L20; the next chunk needs L15 first) — nothing is skippable as “already resident.” `n_ring=4` would fix it (~97% cut) but needs a 1.71 GiB pool vs ~1.1 GiB available (even C geometry falls short). Re-stream thread **fully closed** 2026-12-11 (XT41 dismissed; overlap efficiency measured sufficient — accept the cost, see the XT40 follow-up). See XT40.
+- **XT36** device-side draft→verify chaining (2026-12-11): **measured — skip**. Live-serving per-round timeline: round 10.1–10.7 ms, GPU submit+wait **99.7%**, host-idle exposure **26–33 µs/round (0.3%)** = chaining's ceiling; rounds are verify-GPU-bound (trunk_wait ~9.1–9.6 ms). Also kills XT35 items 9/5 (same ceiling); item 4 was already refuted by the XT40 trace (chunk gap ≤1.9 ms, not ~23 ms). Live XT35 candidates left: items 6, 7 (item 7 closed same day — see XT35-7). See XT36.
+- **XT35-7** `TOP_BLOCKS` sweep (2026-12-11): **measured — keep 512**. Paired patch of the const
+  (`attn.rs`) + `USTRIDE = 2·TB+4` (`pair.rs`; dormant under WMMA but const-asserted), TB ∈ {512,
+  384, 256}, protocol run on long128k (seeds 1–3): prefill +8.6 %/+20.1 %, TTFT −7.9 %/−16.6 %,
+  decode flat — but the greedy quality gate **fails**: outputs diverge within ~57–540 chars and
+  tb256 cites different symbols from the same header (similarity 0.12–0.58). Selection width is
+  load-bearing for retrieval grounding; lower TB = TTFT-vs-quality trade, not free speed. Closes
+  XT35 item 7 — **item 6 (GEMM form autotuning) is the only live grab-bag candidate left**. See XT35-7.
+- **XT42** finer ring-copy semaphore gating (2026-12-11): **measured — positive, gated `MOE_SEM_FINE=1`**
+  (off by default). Each spill layer's ring moe becomes its own compute chunk; the next copy into a
+  reused slot starts as soon as the previous holder's moe reads it (was: whole-chunk signal). Same-window
+  A/B, cold: p-deep chunk mean 739.5→698.7 ms (**−5.5 %**), p-250k 962.9→923.6 (**−4.1 %**); base
+  reproduces XT40 within 0.1 %; **text IDENTICAL** both payloads. Captures most of the ≤7 % residual
+  stall without touching spill sets or budgets. **XT43 not pursued** (its precondition — XT42 proving
+  insufficient — fails). See XT42/XT43.
 
 ## Open
 
@@ -1040,7 +1055,7 @@ order (item 5 from the original list — sustained-clock/power-cap check — **s
    pick per-shape winners (accuracy-neutral, same kernels).
 7. **`TOP_BLOCKS` quality/speed curve**: attended blocks per query is a compile-time constant
    (128×64 cells). Sweep 96/64 on long payloads with a quality gate (token agreement vs 128),
-   not tok/s alone.
+   not tok/s alone. **(2026-12-11 measured — keep 512; quality gate failed, see XT35-7.)**
 8. **Vision encode ∥ text prefill**: image embedding currently serial before prefill; text
    chunks before the first image token don't depend on it.
 9. **Ping-pong step buffers**: two step (BAR) buffers alternate rounds so host writes for round
@@ -1055,7 +1070,23 @@ Files: `crates/engine/src/decode/{step.rs,mixer.rs (run_split callers),tier.rs,w
 `crates/engine/src/moe_cache.rs` (async ensure/prefetch), `crates/gpu/src/exec.rs` (already has
 `submit_async`/`dma_queue`), `crates/server/src/engine_worker.rs` (CPU pinning, autotune at load).
 
-### XT36 — device-side draft→verify token chaining (deep version of XT35 item 9) (2026-12-10, **to try**, measure first)
+**Measurement impact (2026-12-11).** The XT36 per-round timeline (round 99.7% GPU submit+wait;
+host exposure 26–33 µs/round) and the XT40 follow-up trace (inter-chunk gap ≤1.9 ms) close or
+gut most items: **item 9** (ping-pong step buffers) ceiling = write+ple ≈ 0.2% — dead; **item 5**
+(CPU placement, "verify with write_s/sync_s") ceiling ≈ 0.05–0.16% — dead, and its "desktop's busy
+cores" premise is stale (shell-only box, no compositor — Correction 2); **item 4** (cross-chunk ring
+prefetch) estimate refuted by measurement: the per-chunk record+first-DMA gap is ≤1.9 ms, not
+~23 ms → exposure ≤ ~0.2% TTFT at 128K, not ~3%; **item 1** (async decode split pipeline): steady-state
+exposure is small because decode misses are negligible post-warmup (XT39 ledger: p-deep moe bytes ≈
+ring re-stream + ~0.5%; warm decode = levels-matrix max 231.7 tok/s) — structural fencing cost
+remains but the idle it removes is mostly gone; **item 2** (round-to-round expert prefetch): residual
+target is the L15/L19 non-ring miss sets, but warm decode already sits at the matrix max → low
+expected value, and it carries the pending-slot fencing complexity. **Item 6** (GEMM form autotuning at load) remains the only live candidate — **item 7**
+(TOP_BLOCKS quality/speed curve) was measured 2026-12-11 and closed (keep 512; quality gate failed,
+see XT35-7); item 3 (async tier copies) is small per the trace (tier ≤0.7% of prefill wall);
+item 8 (vision ∥ text prefill) is moot for text-only serving.
+
+### XT36 — device-side draft→verify token chaining (deep version of XT35 item 9) (2026-12-10; 2026-12-11 **measured — skip**)
 
 - **Current flow**: draft step runs and waits → host reads draft tokens back → host gathers PLE
   rows per draft token from the host mmap table → writes the step buffer → verify submits. The
@@ -1074,6 +1105,22 @@ Files: `crates/engine/src/decode/{step.rs,mixer.rs (run_split callers),tier.rs,w
 - **Files**: `crates/engine/src/decode/{step.rs,window.rs,mtp.rs,shortlist.rs}` (draft token
   readback sites, window step-buffer writes), `crates/engine/src/ple.rs` (device gather),
   `crates/kernel` draft/sampler output buffers.
+
+**Measured 2026-12-11 — SKIP; the premise is refuted.** Per-round timeline taken from the live
+serving responses' `per_round_us` block (no build, no round-log needed; artifacts
+`~/xt-probes/xt46-{short,salad}.{json,out}`): short (81-tok prompt, 512 generated, ~134 rounds)
+round = **10,121.7 µs** with GPU submit+wait = **99.7%** → host-idle exposure **26.1 µs/round
+(0.3%)**; salad (5,298-tok prompt, 256 generated) round = 10,717.0 µs, 99.7% GPU, exposure
+**32.5 µs/round (0.3%)**. The host parts are tiny and stable: ple 6.1–6.7 µs, sync 4.0–11.5,
+readback ~7.5, write 1.3–1.4, trunk_submit 28–30, draft_wait ~951–1,056, **trunk_wait
+9,112–9,593 µs/round (the verify window's GPU execution — the round is verify-bound)**. The
+"draft→verify gap is pure GPU idle every round" premise does not hold: the whole host loop costs
+≤0.3% of a round, so device-side chaining (kernel + engine surgery across step.rs/window.rs/
+mtp.rs/shortlist.rs/ple.rs) has a **≤0.3% ceiling** — not worth building. Side confirmations:
+`ple` shows no cold-page spikes (mlock restored → pages pre-faulted; the XT32-era 0.4–1.0 ms/token
+gather-stall concern is gone); draft acceptance 61% (short) / 68.5% (salad); decode 193.8/197.9
+tok/s ≈ baseline. The decode lever, if ever wanted, is inside `trunk_wait` (verify GPU execution),
+not the host loop.
 
 ### XT28 fault — interim root-cause analysis (2026-12-11, static review + existing logs, no new probes)
 
@@ -1489,3 +1536,127 @@ perfect-overlap bound (≤0.22 s/chunk ≤ ~30% deep / ~23% 250k) is not reachab
 not serialized — current exposure is single-digit percent. **The ring re-stream thread is fully
 closed: geometry (XT40), staging (XT41) and overlap are all measured or proven dead ends. No
 further prefill DMA work is justified.**
+### XT35-7 — `TOP_BLOCKS` quality/speed sweep (2026-12-11, **measured — keep 512**)
+
+**Design.** `TOP_BLOCKS` (`crates/engine/src/attn.rs:29`, = 512 blocks = 2048 cells/query) is the
+indexer's per-query selection width; it feeds the live paths (`ScoreArgs.k` in `attn/record.rs`,
+`SparseArgs.k` in `attn/sparse.rs`, `SLOTS_MIN = 4·TB`, scratch sizing). The only compile-time
+coupling is `pair.rs:208`'s const-assert `N_CHUNKS·32 ≥ USTRIDE−2` with hardcoded
+`USTRIDE = 1028 = 2·512+4` — the pair/union path is **dormant under `PF_ATTN_WMMA=1`** (our serving
+config; `Pair::new` returns `None`) but the assert is const-evaluated regardless. Sweep = paired
+patch of both constants (`USTRIDE = 2·TB+4` keeps the dormant path consistent): TB ∈ {512, 384, 256}
+→ N_CHUNKS 33/25/17. Three binaries built from one tree; source restored via `git checkout` after
+(`.bak-xt47` backups left untracked). GPU clocks pinned `high` for the whole campaign (PROTOCOL rule
+2; the box was already high). Probing via the test entry with the variant binary copied over
+`target/release/amd-engine-server` (rm-first: the running main keeps its own inode); main unloaded
+for the windows, reloaded and verified after.
+
+**Speed** (`bench-endpoint`, long128k = 127,998 tok, seeds 1–3, temp-1.0 protocol, warmup on;
+within-variant spread <0.5 %; `bench/results/xt47-tb{512,384,256}.jsonl`):
+
+| TB | prefill tok/s (med) | TTFT med | decode tok/s (med) | trunk_wait |
+|----|--------------------|----------|--------------------|------------|
+| 512 | 2,500 | 51.2 s | 214.3 | 10.66 ms |
+| 384 | 2,715 (+8.6 %) | 47.2 s (−7.9 %) | 215.1 (noise) | 10.36 ms |
+| 256 | 2,997 (+20.1 %) | 42.7 s (−16.6 %) | 211.1 (noise) | 10.45 ms |
+
+Prefill scales with attended cells as expected; **decode is flat** (trunk_wait unchanged — the
+per-round decode selection is not the bottleneck). Draft acceptance similar across variants.
+
+**Quality gate — failed.** Temp-1.0 `text_hash` diverges for every seed across all variants
+(expected chaotic amplification; all runs finish 512 tok, `finish=length`). The informative test is
+greedy (temp 0) first-divergence on the same retrieval-heavy payload (a llama.cpp kv-cells developer
+guide written from the 128K context; all 512 tokens go to reasoning):
+
+| pair | common prefix | similarity | divergence point |
+|------|--------------|------------|------------------|
+| 512 vs 384 | 57 chars | 0.191 | immediate, phrasing-level |
+| 512 vs 256 | 540 chars | 0.576 | **factual** — cites `llama_memory_status_combine` vs `llama_memory_bufs::emplace` from the same header |
+| 384 vs 256 | 57 chars | 0.121 | immediate |
+
+Reduced selection widths drop/misrank context blocks on a retrieval task — the indexer is
+load-bearing for grounding, not just speed. The item's deeper points (96/64) were not run: both
+measured reductions already degrade grounding.
+
+**Verdict: keep `TOP_BLOCKS = 512`.** Lower values are a TTFT-vs-grounding trade (−17 % TTFT at 256
+for measurable factual drift), not free prefill speed. Revisit only if deep-context TTFT becomes the
+top priority **and** a retrieval-quality eval exists to gate it; any future sweep must patch
+`TOP_BLOCKS` and `USTRIDE` together (pair.rs const-assert).
+
+Artifacts: `~/xt-probes/bin-tb{512,384,256}` (baseline sha `61f5bea3…` restored into
+`target/release/`), `~/xt-probes/xt47-*-t0.json`, `bench/results/xt47-*.jsonl`. Yaml untouched.
+
+### XT42 — finer semaphore granularity for ring copies (2026-12-11; **measured — positive, gated `MOE_SEM_FINE=1`**)
+
+- **Observation**: the tightest cover window in the prefill ring pipeline is the
+  adjacent spill pair L19/L20. L20's copy (`dma[2]`, 428 MiB ≈ 54 ms at ceiling rate)
+  is gated on `comp_sem=2` = the whole comp[1] segment (L15–L18) finishing, then has
+  only comp[2] (L19 alone, ~15 ms at 2048 tok) to hide in before comp[3] needs L20
+  resident. But buf0's last actual read is L15's `pf_moe` — signalling after the L15
+  segment alone (before L16–18) would start the L20 copy ~45 ms earlier, ~4x its
+  cover window, capturing most of the ≤7%/chunk residual stall estimated in the
+  XT40 follow-up without touching spill selection or budgets.
+- **Shape**: split the comp[1] signal (or add an extra timeline value signalled after
+  the L15 `pf_moe` dispatch group inside the segment) and gate `dma[2]` on it.
+  Generalises: signal per spill-layer segment-end rather than per compute-chunk end
+  where a buffer's last read precedes the segment end.
+- **Caveat/measurement**: current stall figures are *estimates* (host wall + XT7 rates
+  + segment arithmetic from `pf_trace`, whose ring-path submit/wait are structurally
+  0 — see XT40 follow-up). No per-segment GPU-wait measurement exists yet; the gated
+  `dma_sem` observation (~15 lines, noted in XT40 follow-up) or timed-run kernel
+  stamps on the ring segments would provide it. Measure before/after: chunk wall at
+  p-deep/p-250k via PF_TRACE + levels bench cold prefill.
+- **Files**: `crates/engine/src/decode/prefill/run.rs` (`run_prefill_ring` semaphore
+  wiring), `crates/engine/src/decode/trace.rs` (observation).
+
+**Result (2026-12-11, built + A/B measured — positive).** Implementation: with `MOE_SEM_FINE=1`
+each spill layer's ring moe (+ harvest) closes its own compute chunk (S+1 → 2S+1 chunks); `dma[k]`
+waits on the previous holder's moe-chunk signal (`comp_sem = 2·prev+2`) instead of the whole coarse
+chunk (`prev+2`); moe chunks wait their own copy (`dma_sem = j+1`); rest chunks carry no ring wait.
+The two-queue design (dedicated `dma_queue`, `exec.rs:332`) makes the cross-queue gates
+deadlock-free; an `assert!` guards the 2S+1 chunk count; the coarse path is unchanged when off.
+
+Same-window A/B (base phase first, PF_TRACE=1 in both arms, cold p-deep + p-250k, test-entry env
+swapped between phases via yaml with watcher settle, yaml restored, main reloaded + verified):
+
+| run | chunks | base mean | fine mean | Δ | base sum | fine sum |
+|-----|--------|-----------|-----------|---|----------|----------|
+| p-deep (79,162 tok) | 39 | 739.5 ms | 698.7 ms | **−5.52 %** | 28.84 s | 27.25 s |
+| p-250k (249,978 tok) | 122 | 962.9 ms | 923.6 ms | **−4.09 %** | 117.48 s | 112.67 s |
+
+The base arm reproduces the XT40 follow-up numbers within 0.1 % (deep mean 739.5 vs 739.6; 250k
+962.9 vs 961.6) — a genuine control at negligible cross-session drift. Min/max improved too (deep
+max 858→824 ms; 250k max 1,398→1,369). **Text IDENTICAL** on both payloads (591/1,872 chars;
+128/512 completion tokens; finish=length). The gain matches the item's premise: most of the ≤7 %
+residual stall was gate lateness, not DMA rate.
+
+**Verdict: positive — kept in tree behind `MOE_SEM_FINE=1` (inert by default).** Serving envs
+untouched; adopting is a one-line env addition per entry if wanted. n=1 A/B pair — a reversed-order
+confirmation is available but the margin (−4…−5.5 % vs ≤0.3 % drift) plus the XT40 cross-check make
+reversal unlikely. Main now runs the gated build with the gate off (behaviourally identical to the
+baseline binary). Artifacts: `~/xt-probes/xt42-{base,fine}.{log,out}`, `bin-semfine` (sha
+`84b61966…`), `run.rs.bak-xt42`.
+
+### XT43 — evaluate spreading the spill set (2026-12-11, **not pursued — XT42 precondition not met**)
+
+- **Idea**: spill layers [15,19,20,24] contain one adjacent pair (19/20) whose short
+  inter-spill compute segment (~1 layer) is the thinnest copy-cover window in the
+  ring pipeline. Spreading spills evenly (~10 layers apart) would give every gated
+  copy a full segment (~150 ms) vs its ~54 ms copy time, driving exposed stall to ~0.
+- **Why likely negative**: spill membership is not free — promoting L20 costs
+  +428 MiB resident weights (pool −264 slots on the steep XT6 curve) and demoting a
+  currently-resident layer (e.g. L27) gives it an unmeasured decode working set.
+  XT6 already measured promoting a spill layer net-negative on decode; the prefill
+  gain is capped at the ≤7% residual stall (XT40 follow-up), most of which XT42
+  captures without touching the spill set. Evaluate only if XT42's finer gating
+  proves insufficient *and* a candidate demotion layer's working set is measured
+  small (round-log per-layer stats).
+- **Files**: weights placement / `dyn_reserve` (`crates/server/src/engine_worker.rs`,
+  `crates/engine/src/decode/build.rs`), spill selection in weights load.
+
+**Disposition (2026-12-11): not pursued.** The item's own gate — "evaluate only if XT42's finer
+gating proves insufficient *and* a candidate demotion layer's working set is measured small" — fails
+on the first condition: XT42 captured −4…−5.5 % of prefill wall without touching the spill set. The
+second condition was already argued negative (XT6: promoting a spill layer is net-negative on decode;
+pool −264 slots on the steep curve). Spill set {15,19,20,24} stays as is, consistent with the
+XT15/XT23 KEEP-static decisions. Closed without probes.
