@@ -1,0 +1,41 @@
+amd-engine-server: listening on http://127.0.0.1:5805
+weights: VRAM budget 17.41 GiB (free 19.96 GiB - reserve 2.55 GiB): device 17.15 GiB, host 1.62 GiB (12 MoE tensors)
+moe_cache: 4 spilled layers ([15, 19, 20, 24]), 582 slots (945.8 MiB in VRAM, aged LFU, 466 slots when KV shared (187.0 MiB))
+engine: vision tower loaded in 0.33 s (1 MiB of parameters and 0 of 850 MiB of weights on the card (67 MiB of device heap were free, reserve 256), the rest streamed from host memory, scratch 417 of the prefill scratch's 419 MiB)
+engine: model loaded in 5.22 s
+engine: ctx 262144 | kv q8 (hot 65536, slots 4096) | prefill ring 2 | gdn delta
+engine: memory (MiB)            device       BAR      host
+engine:   weights                17557.9     333.4    1664.0
+engine:   step buffer                          0.1          
+engine:   decode scratch             2.7                    
+engine:   GDN states                62.8                    
+engine:   K/V caches               840.0                    
+engine:   MTP K/V cache             84.0                    
+engine:   K/V history (host)                          2992.0
+engine:   K/V slots                  2.9                    
+engine:   window scratch            16.7                    
+engine:   draft shortlist           78.8       0.2          
+engine:   MoE cache pool           945.8                    
+engine:   MoE cache ptrs                       0.0          
+engine:   MoE cache ids                                  0.0
+engine:   prefill scratch          419.4                    
+engine:   prefill step + PLE                  16.0          
+engine:   = listed               20010.9     349.8    4656.0
+engine:   process holds          20012.5     353.8    5621.5
+engine:     high-water           20012.5     353.8    5634.5
+engine:   heap size              20464.0   20464.0   32031.8
+engine:   budget                 20435.7   20435.7   32016.6
+engine:   usage (driver)         20368.1   20368.1    5621.6
+engine:   free                      67.6      67.6   26395.0
+engine:   checkpoints held 0; park copies 12.7 KB per position + its checkpoints
+engine:   prefill scratch, chunks of 2048 tokens: 419.4 MiB
+engine:     decoded weights | mixer input tiles        73.0
+engine:     mixer down partials | mixed                48.0
+engine:     residual                                   64.0
+engine:     small                                       3.1
+engine:     family region                             229.3
+engine:     exact-mode inputs                           2.1
+engine:     family region = largest of: GDN 164.5, attention 165.4, MoE 229.3, PLE 144.3, MTP 122.5
+engine: n-gram table not locked (Cannot allocate memory (os error 12)); raise LimitMEMLOCK for this service
+moe_cache: hits 11920 misses 569 (95.4% hit) | dma 924.6 MiB in 147.08 ms (287 miss runs / 872 calls) | lookup 0.21 ms | slots 582/582 (shallow) | L15:95%(3177/3337) L19:96%(2855/2973) L20:95%(3010/3154) L24:95%(2878/3025)
+engine: prompt 170 decoded / 0 cached (0.0% hit, 617.0 tok/s) | gen 512 (209.6 tok/s)

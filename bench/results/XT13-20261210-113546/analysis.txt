@@ -1,0 +1,30 @@
+XT13 — footprint-log A/B + spill-set A/B (first successful pass)
+Date: 2026-12-10. Workload: /tmp/xt6-payload.json (128K technical doc, gen 1024).
+Sampling: the payload's own params (temp 1.0, top_p 0.95, top_k 20, seed 1) — NOT serving
+defaults; XT14 redid the spill comparison under serving-default sampling.
+Env: PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1 + jemalloc preload (serving-faithful).
+
+run  config                          decode    misses  dma_ms  rounds  acc
+r1   static {15,19,20,24}           219.0 tok/s  845   200.7   404   76.8%
+r2   + MOE_FOOTPRINT_LOG (every 8)  213.9        781   202.1   404   76.8%
+r3   force {6,19,20,24}             209.0        881   244.9   404   76.8%
+r4   force {4,5,6,17}               211.0       1712   388.9   404   76.8%
+
+Verdicts:
+- Footprint-log overhead ~free: -2.3% decode is inside the single-run noise band; misses/DMA
+  unchanged (small negative matches sampled windows skipping ensure(), probe-only).
+- alt2 {4,5,6,17}: 2x misses, +94% DMA — dead (confirmed under serving params in XT14).
+- static vs alt1 here favored static by 4.6% — LATER SHOWN TO BE NOISE (see XT15: the two
+  sets tie on long-context under serving params; single-run deltas of ~4-5% are not reliable).
+
+Ops findings (cost an afternoon, recorded in 7900xt_todo.md):
+- The engine lazy-loads on the FIRST request; /health polling never triggers loading. Probe
+  scripts must send the workload request to trigger load. v1 of this probe health-gated and
+  early-returned -> looked like a startup deadlock (worker idle in rx.recv(), 4 threads,
+  silent after "listening"). It was not a binary/env/GPU problem.
+- pkill -f patterns self-match when the same command line contains the unbracketed literal
+  elsewhere (killed two SSH sessions mid-command); always run kill+launch inside a script file.
+
+Files: r{1..4}-roundlog.jsonl (per-round moe_*/acceptance fields), r{1..4}-server.log
+(moe_cache line confirms the spill set per run), r{1..4}-result.json (timings), probe-v2.sh,
+analyze.py.

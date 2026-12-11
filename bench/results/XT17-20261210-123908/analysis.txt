@@ -1,0 +1,48 @@
+XT17 — post-merge performance re-baseline (2026-12-10)
+=======================================================
+Binary: merged 246de67 (upstream master f3db0ee: pf_pair_union/pf_attn_pair prefill attention,
+wave64 default for 4-column windows, depth-3 inside tool calls via --call-margins) + WIP knobs (inert).
+Launch: amd-engine-server --ctx 262144 --kv q8 --spec 2 --mmproj <mmproj-BF16> --port 5805
+Env: PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1, jemalloc preload, AMD_ENGINE_MODEL=UD-IQ4_XS.
+Payloads/params: identical to XT14 (p-long/p-toolcall/p-patch/p-novel; serving sampling
+temp 0.6 / top_p 0.95 / top_k 40 / min_p 0.05 / repeat_penalty 1.05, fixed seed per payload).
+Note: "--ngram" is not a CLI flag (never was in the server crate); an xt17 v1 draft passed it
+and died instantly on the strict parser. Health gate = port responds; model load happens on
+the first request (~5.5 s with warm page cache).
+
+Single-run table (XT14-static old binary  ->  XT17 merged):
+wl        decode tok/s       prefill tok/s     prompt_ms      acc%    rounds   misses  dma_ms
+long      201.5 -> 205.8     2292.4 -> 2288.9  55837 -> 55923  70.4=70.4  424=424   803->804   223.9 -> 207.8
+toolcall  170.2 -> 169.7     2811.3 -> 2775.7  1178 -> 1193    39.4=39.4  140=140   467=467    103.7 -> 104.9
+patch     163.6 -> 160.1     2784.9 -> 2789.5  1189 -> 1187    51.8=51.8  55=55     347=347    82.1 -> 87.6
+novel     209.6 -> 222.8     617.0 -> 621.2    276 -> 274      67.4=67.4  218=218   569=569    147.1 -> 127.7
+
+Repeats: XT17b (3x interleaved novel/long on the merged binary), see sibling directory.
+Merged combined samples: novel {222.8, 217.1, 213.4, 214.6} mean 217.0;
+long {205.8, 208.6, 204.2, 209.1} mean 206.9 +/- 2.1.
+
+Verdicts
+--------
+1. No regressions from the merge. Long-context decode: merged 206.9+/-2.1 (n=4) vs old-binary
+   206.8+/-0.9 (n=3, XT15) -> identical. toolcall/patch deltas (-0.3%, -2.1%) sit inside the
+   established single-run noise band (+/-1.5-3%). Acceptance, rounds and misses are bit-identical
+   per workload (fixed seeds -> same token stream), so the A/B is unconfounded.
+2. Upstream's claimed wins do not materialize on this card/payloads:
+   - pf_pair_union/pf_attn_pair "cold prefill ~7% faster (default on Q8_0 cache)": measured
+     -0.2% on 128K cold prefill (2292 -> 2289 tok/s). Upstream measures on an XTX; the XT card
+     sees no benefit at this shape.
+   - "depth 3 inside tool calls (+1.6%/+0.9%)": NOT exercised — p-toolcall/p-patch are single
+     user-message payloads with no tools/tool_call structure, so call-margins never engage.
+     Verifying that claim needs a real multi-turn tool-call payload.
+   - wave64 4-column windows: neutral on long decode (207.3 vs 206.8).
+3. novel decode: merged mean 217.0 (4 samples, range 213.4-222.8) vs old-binary single run
+   209.6 -> possible +3.5%, but the old side has n=1; not significant by our method rule.
+   A proper A/B would need the old binary rebuilt (detached worktree at 0f52208). Parked.
+4. long dma_ms: merged 199.5+/-9.9 (n=3) vs old single 223.9; misses identical (803-804), so
+   DMA volume is unchanged — the delta is transfer-timing variance, no action.
+
+Method notes
+------------
+- Model load ~5.5 s with warm page cache (earlier sessions' 60-90 s loads were cold-cache);
+  case wall times are therefore dominated by prefill+decode only.
+- Single-run decode noise +/-1.5-3% (XT15): differences under ~5% need repeats before believing.

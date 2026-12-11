@@ -1,0 +1,53 @@
+gpu: Radeon RX 7900 XT (RADV NAVI31) (queue family 1)
+host src: Heap::Host 512 MiB | bar src: 256 MiB
+
+== bandwidth vs copy size — 32 MiB total per command buffer ==
+--- Heap::Host (GTT) -> Heap::Device, compute queue (run_reusable) ---
+copy_KiB	n_copies	median_ms	GB/s
+64	512	5.301	6.33
+128	256	4.670	7.19
+256	128	4.260	7.88
+512	64	4.092	8.20
+1024	32	4.079	8.23
+2048	16	4.009	8.37
+4096	8	3.994	8.40
+8192	4	3.991	8.41
+16384	2	3.950	8.50
+32768	1	3.945	8.50
+--- Heap::Bar -> Heap::Device, compute queue ---
+copy_KiB	n_copies	median_ms	GB/s
+64	512	0.266	126.30
+256	128	0.085	395.91
+1024	32	0.066	509.30
+4096	8	0.061	549.23
+16384	2	0.060	559.12
+
+== coalescing sim — 6 MiB total (typical ensure() miss run is ~5.8 MiB), Heap::Host -> Device ==
+n_copies	copy_KiB	median_ms	GB/s
+1	6144	0.740	8.50
+2	3072	0.766	8.21
+3	2048	0.747	8.43
+4	1536	0.773	8.14
+6	1024	0.755	8.34
+8	768	0.786	8.01
+12	512	0.770	8.17
+16	384	0.806	7.81
+24	256	0.802	7.84
+32	192	0.832	7.56
+
+== queue comparison — 32 MiB total per submission, Heap::Host -> Device ==
+copy_KiB	n	compute_ms	compute_GB/s	dma_ms	dma_GB/s
+512	64	4.111	8.16	4.543	7.39
+4096	8	3.980	8.43	4.335	7.74
+32768	1	3.952	8.49	4.295	7.81
+
+== single copy via once() (per-call overhead included) ==
+copy_MiB	median_ms	GB/s
+0.0625	0.119	0.55
+0.25	0.119	2.20
+1	0.229	4.58
+4	0.548	7.65
+16	1.961	8.56
+64	7.718	8.70
+
+== done ==

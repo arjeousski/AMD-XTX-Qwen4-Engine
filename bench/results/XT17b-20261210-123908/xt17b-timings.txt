@@ -1,0 +1,6 @@
+novel-r1 done
+long-r1 done
+novel-r2 done
+long-r2 done
+novel-r3 done
+long-r3 done

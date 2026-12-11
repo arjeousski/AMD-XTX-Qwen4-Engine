@@ -1,0 +1,4 @@
+
+thread 'main' (16004) panicked at crates/engine/src/decode/prefill.rs:47:9:
+PF_MAX_TOK = 4096
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

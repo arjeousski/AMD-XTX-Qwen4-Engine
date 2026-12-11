@@ -1,0 +1,7 @@
+moe_cache: 4 spilled layers ([15, 19, 20, 24]), 580 slots (942.5 MiB in VRAM, aged LFU, 464 slots when KV shared (187.0 MiB))
+engine: model loaded in 4.62 s
+engine: ctx 262144 | kv q8 (hot 65536, slots 4096) | prefill ring 2 | gdn delta
+moe_cache: KV slots active -> shrinking to 464/580 slots (0 experts evicted)
+moe_cache: ring-seeded layers [24] from 1 ring slots (256 reserved, 208 allocatable)
+moe_cache: hits 22705 misses 1421 (94.1% hit) | dma 2309.1 MiB in 378.30 ms (710 miss runs / 1616 calls) | lookup 1.01 ms | slots 464/580 (kv-shared) | L15:91%(5868/6424) L19:93%(5487/5878) L20:92%(5589/6063) L24:100%(5761/5761)
+engine: prompt 127998 decoded / 0 cached (0.0% hit, 2384.4 tok/s) | gen 1024 (195.0 tok/s)

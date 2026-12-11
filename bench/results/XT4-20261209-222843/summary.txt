@@ -1,0 +1,10 @@
+-- control:
+moe_cache: hits 833 misses 228 (78.5% hit) | dma 370.5 MiB in 58.38 ms (64 miss runs / 72 calls) | lookup 0.02 ms | slots 246/362 (kv-shared) | L19:80%(285/356) L20:77%(267/349) L24:79%(281/356)
+engine: prompt 127998 decoded / 0 cached (0.0% hit, 752.9 tok/s) | gen 64 (179.5 tok/s)
+-- score0:
+moe_cache: hits 827 misses 229 (78.3% hit) | dma 372.1 MiB in 54.92 ms (64 miss runs / 72 calls) | lookup 0.02 ms | slots 245/361 (kv-shared) | L19:79%(281/357) L20:77%(264/345) L24:80%(282/354)
+engine: prompt 127998 decoded / 0 cached (0.0% hit, 729.6 tok/s) | gen 64 (183.4 tok/s)
+-- maxtok4096:
+-- wmma:
+moe_cache: hits 945 misses 226 (80.7% hit) | dma 367.2 MiB in 53.65 ms (65 miss runs / 78 calls) | lookup 0.02 ms | slots 245/361 (kv-shared) | L19:81%(326/402) L20:80%(309/387) L24:81%(310/382)
+engine: prompt 127998 decoded / 0 cached (0.0% hit, 750.3 tok/s) | gen 64 (175.1 tok/s)

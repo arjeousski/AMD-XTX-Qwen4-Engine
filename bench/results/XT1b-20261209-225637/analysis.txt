@@ -1,0 +1,13 @@
+round entries (filtered): 404 of 404
+    bucket  count  round_ms  verify_ms  draft_ms
+   1-25        25    15.291     13.963     1.298
+  26-50        25    12.491     11.276     1.193
+  51-100       50    12.824     11.555     1.257
+ 101-200      100    12.490     11.214     1.258
+ 201-400      200    12.600     11.290     1.290
+ 401-404        4    11.638     10.451     1.163
+
+first 100 vs rest   round_ms: 13.357 vs 12.551  (delta +0.806 ms)
+first 100 vs rest  verify_ms: 12.087 vs 11.254  (delta +0.833 ms)
+first 100 vs rest   draft_ms: 1.252 vs 1.278  (delta -0.027 ms)
+tokens: 1024 over 404 rounds (2.53 tok/round)

@@ -1,0 +1,32 @@
+XT14 — spill-set performance matrix under SERVING-DEFAULT sampling
+Date: 2026-12-10. Sampling (swap-filter defaults): temp 0.6, top_p 0.95, top_k 40, min_p 0.05,
+repeat_penalty 1.05, seed 1, thinking off. Workloads: long = 128K technical doc (gen 1024);
+toolcall = qwen-toolcall agent text ~3.3K (gen 251); patch = qwen-patch code ~3.3K (gen 112);
+novel = novel.txt prose ~170 (gen 512). Configs: static {15,19,20,24}; alt1 {6,19,20,24};
+alt2 {4,5,6,17} via the MOE_SPILL_FORCE knob (weights.rs, WIP).
+
+workload   config    decode     misses  dma_ms  rounds  acc     tok/rd
+long       static    201.5      803     223.9   424    70.4%   1.78
+long       alt1      210.2      823     194.2   424    70.4%   1.78
+long       alt2      203.4      1544    356.2   424    70.4%   1.78
+toolcall   static    170.2      467     103.7   140    39.4%   1.51
+toolcall   alt1      166.5      475     112.1   140    39.4%   1.51
+toolcall   alt2      166.2      595     136.3   140    39.4%   1.51
+patch      static    163.6      347     82.1    55     51.8%   1.58
+patch      alt1      157.3      332     84.3    55     51.8%   1.58
+patch      alt2      159.0      434     92.9    55     51.8%   1.58
+novel      static    209.6      569     147.1   218    67.4%   1.78
+novel      alt1      223.5      550     121.4   218    67.4%   1.78
+novel      alt2      205.7      818     200.6   218    67.4%   1.78
+
+Findings:
+- Acceptance is IDENTICAL across configs within each workload (same seed; spilling does not
+  change the math) -> the A/B is unconfounded. Regime spread is large: toolcall 39.4% vs
+  long 70.4% accepted/drafted (agent/JSON text drafts much worse).
+- alt2 {4,5,6,17} loses everywhere: misses 1.5-2x on all four workloads. The XT11 early-layer
+  preference is dead under serving conditions.
+- static vs alt1 split by regime on these single runs (alt1 +4.3% long / +6.6% novel; static
+  +2-4% toolcall/patch) — but see XT15: the long-context delta did not replicate.
+
+Files: <case>-roundlog.jsonl, <case>-server.log, <case>-result.json for all 12 cases,
+xt14-p-*.json payloads, probe.sh, analyze.py.

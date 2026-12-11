@@ -1,0 +1,19 @@
+round entries (filtered): 404 of 404
+    bucket  round_ms   verify |  misses  runs  dma_MiB   dma_ms   MB/s
+   1-25       14.750   13.501 |     317    89    515.1     70.6   7293
+  26-50       12.035   10.867 |      89    55    144.6     20.7   6981
+  51-100      12.329   11.139 |     100    63    162.5     24.1   6742
+ 101-200      12.375   11.110 |     104    85    169.0     31.9   5306
+ 201-400      12.172   10.946 |     228   175    370.5     64.5   5747
+ 401-404      10.852    9.804 |       7     5     11.4      1.6   7065
+
+first 100 vs rest   round_ms: 12.860 vs 12.221  (delta +0.639 ms)
+first 100 vs rest  verify_ms: 11.662 vs 10.985  (delta +0.677 ms)
+first 100 vs rest     moe_misses: 506 vs 339
+first 100 vs rest  moe_miss_runs: 207 vs 265
+first 100 vs rest  moe_dma_bytes: 862191616 vs 577634304
+first 100 vs rest moe_dma_ms: 115.4 vs 97.9
+layer misses first-100: {15: 146, 19: 110, 20: 123, 24: 127}
+layer misses rest:      {15: 93, 19: 74, 20: 92, 24: 80}
+storm: first-25 excess vs steady ~63 ms; dma_ms inside first-25: 71 ms (515 MiB)
+wrote bench/results/XT2-20261209-231017/rounds.csv

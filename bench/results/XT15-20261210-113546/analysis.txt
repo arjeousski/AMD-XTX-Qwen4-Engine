@@ -1,0 +1,25 @@
+XT15 — variance resolution: static vs alt1 on the long-context workload (3x interleaved)
+Date: 2026-12-10. Same payload/sampling/env as XT14-long (serving defaults, seed 1).
+Interleaved order s1 a1 s2 a2 s3 a3 to cancel drift.
+
+run  set                decode     misses  dma_ms  acc
+s1   static             207.3      804     202.0   70.4%
+a1   alt1 {6,19,20,24}  210.5      823     193.3   70.4%
+s2   static             205.7      803     201.8   70.4%
+a2   alt1               204.4      827     211.3   70.4%
+s3   static             207.3      803     197.2   70.4%
+a3   alt1               205.7      827     209.9   70.4%
+
+Means: static 206.8 +/- 0.9 tok/s; alt1 206.9 +/- 3.1 tok/s -> TIE.
+XT14's single-run "+4.3% for alt1 on long" was noise (a1 was an upward outlier).
+XT13's single-run "-4.6% for alt1" (temp-1.0 params) was noise in the other direction.
+static has consistently fewer misses (803-804 vs 823-827); DMA bands overlap.
+
+Final verdict (with XT13/XT14): KEEP the static spill set {15,19,20,24}. No alternative shows
+a real speedup on any regime; alt2 is decisively worse everywhere. Dynamic-spill phase 2 stays
+parked (best-case headroom ~0-2%, inside noise). Optional follow-up if prose traffic matters:
+3x novel repeats (XT14's alt1 +6.6% there was mechanically consistent — fewer misses and DMA —
+but unreplicated).
+
+Method note: single-run decode noise is +/-1.5-3%; differences under ~5% need repeats.
+Files: {s,a}{1..3}-roundlog.jsonl / -server.log / -result.json, probe.sh.

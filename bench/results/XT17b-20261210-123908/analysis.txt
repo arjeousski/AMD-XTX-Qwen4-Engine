@@ -1,0 +1,17 @@
+XT17b — 3x interleaved repeats on the merged binary (2026-12-10)
+=================================================================
+Same launch/payloads as XT17; purpose: variance pin-down for the single-run signals
+(novel decode +6.3%, long dma -7.2%).
+
+novel: r1 217.1 / r2 213.4 / r3 214.6 tok/s -> mean 215.0, sd 1.9; misses 569 x3;
+       dma 137.7 +/- 1.5 ms; prompt_ms 270-271
+long:  r1 208.6 / r2 204.2 / r3 209.1 tok/s -> mean 207.3, sd 2.7; prompt_ms 55.7-56.1 s;
+       misses 803-804; dma 199.5 +/- 9.9 ms
+
+Combined with the XT17 single runs (novel 222.8, long 205.8):
+novel mean 217.0 over 4 samples (range 213.4-222.8)
+long  mean 206.9 over 4 samples (range 204.2-209.1)
+
+Old-binary references: long 206.8 +/- 0.9 (XT15, n=3); novel 209.6 (XT14, n=1).
+Conclusion: long identical to the old binary; novel possibly +3% but the old side has n=1 —
+parked unless prose decode becomes a priority. Full verdicts in ../XT17-*/analysis.txt.

@@ -1,0 +1,4 @@
+long 66.4s
+toolcall 7.3s
+patch 6.2s
+novel 7.0s
