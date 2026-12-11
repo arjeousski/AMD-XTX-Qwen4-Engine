@@ -65,6 +65,10 @@ High-level log of every XT probe; detail and method notes live in the entries be
   pre-existing env items (parity mode A open item; vs_ggml IQ4_NL coverage gap; real_model dump
   drift). XT42 fine gating is now the serving default: main reloaded on `4187a253`, cold p-deep
   TEXT IDENTICAL. See XT49.
+- **XT37** residual window as extension C (2026-12-11): **measured — ADOPTED default-ON.** Level
+  matrix (84 records, control vs extc): real-text cold misses −5…−27 % (long40k 434→315, DMA
+  705→512 MiB), short/warm repeats → 0; speed-neutral, text + promotions intact. p-deep alone showed
+  nothing (synthetic payload — no eviction pressure). `MOE_EXT_C=0` opts out. See XT37.
 - **XT48** GEMM form landscape sweep (2026-12-11, closes XT35 item 6): **measured — flat, no
   autotuning**. Zero-build env sweep of the F15 form space on cold p-deep (one config per load):
   all seven single-axis variants (wm2/4/8, ahead4/8, xrows1, expw1) are −0.3…−0.6 % vs default and
@@ -1166,7 +1170,7 @@ not the host loop.
   chunk, diff byte-for-byte. Whichever buffer differs is the corrupted state. Secondary:
   threshold sweep 128/256/384/512; `cache_prompt=false` to exclude the checkpoint copy.
 
-### XT37 — activate the residual window as extension C after handoff (2026-12-11, **candidate, low priority**)
+### XT37 — activate the residual window as extension C after handoff (2026-12-11; **measured — ADOPTED default-ON**, `MOE_EXT_C=0` opts out)
 
 - **Idea**: the prefill scratch's residual region (64 MiB at PF2048 ≈ 39 slots) is the only
   decode-dead bytes XT29 v2 doesn't use: live only until `pf_last`'s hidden row is consumed
@@ -1183,6 +1187,47 @@ not the host loop.
   outside slot-starved mixed traffic. Fold in only if `attach()` is touched for other reasons.
 - **Files**: `crates/engine/src/moe_cache.rs` (`attach`/`slot_dst`),
   `crates/engine/src/decode/prefill/run.rs` (`attach_scratch_pool`, handoff copy site).
+- **Recon update (2026-12-11)**: the "working sets already fit" premise only holds for L20/L24 —
+  existing SSE logs show `slots 682/682` (pool saturated) with steady-state L15 89–92 % / L19 91–92 %
+  hit = eviction misses on two of four spill layers (~460 misses/run, 757 MiB DMA in ~124 ms; decode is
+  synchronous-submit so miss waits are exposed — the A/B measures the recoverable wall directly).
+- **Built (2026-12-11)**: route (a) behind `MOE_EXT_C=1` (default off, structurally inert: gate false
+  → nc=0). C derived inside `attach` as the A/B gap `[off_a+bytes_a, off_b)`; third `slot_dst` branch;
+  `invalidate_extra` covers C for free. Fill-order safety verified in code: allocation is index-sequential
+  (`filled` counter, moe_cache.rs:540/:692); the ring-keep registration jump (`filled = n_reg*N_EXP`,
+  ~512) stays below C start (≥683). Binary `~/xt-probes/bin-extc` (sha `63909b8b…`); lint baseline
+  refrozen. Smoke passed (`MOE_EXT_C` eprintln live, +37 slots).
+- **p-deep A/B (2026-12-11, same window, cold): no change on that payload.** c1 arm 718/718 slots vs
+  base 681/681; misses identical (167, 94.8 %; per-layer counts exactly equal — L15 735/829, L19
+  731/804), DMA within noise (47.5 vs 48.1 ms), prompt wall unchanged (28.17 vs 28.25 s), **text
+  IDENTICAL** (590 chars — route (a) fill-order safety confirmed); decode round median 11.19 vs
+  11.31 ms (−1.1 %, noise). Mechanism on this payload: p-deep is synthetic repetitive text whose
+  expert working set fits the pool — zero eviction pressure, so capacity changed nothing. Mixed
+  traffic cannot create residency carry-over either: `invalidate_extra` clears the extension at
+  every prefill entry.
+- **Full level matrix (2026-12-11, `bench_levels.py ten --variants control,extc`, 84 records,
+  results `bench/results/levels-ten-20261211-112955.{md,jsonl}`): real miss reduction on real text.**
+  Identity proxies hold (predicted_n equal in every cell; slot_promotions within 0.03 % — seeds are
+  fixed per rep). Cold: long40k misses 434→315 (−27 %, DMA 705→512 MiB), long80k 399→365 (−8.5 %),
+  long128k 342→324 (−5.3 %), long250k 305→286 (−6.2 %); short/warm repeats 51→**0** (83→0 MiB).
+  Warm cells identical except long250k/warm 172→164 (−4.7 %); short/cold identical (205=205).
+  Speed: prefill identical everywhere; decode deltas scatter ±2–4 % inside the noise band (DMA
+  savings are tens of ms against second-scale walls) — **speed-neutral, strictly fewer misses/DMA,
+  no corruption in 84 records**. Mechanism correction: real document text routes to a more diverse
+  expert set — at depth the prefill ring-keep registration overflows the pool and window C absorbs
+  the overflow. The recon-update bullet's eviction-pressure reading was right for real text after
+  all; the p-deep-only "first-touch" reading was payload-specific. (The `extc` variant line in
+  `bench_levels.py` is now redundant — control equals it post-adoption.)
+- **ADOPTED default-ON (2026-12-11, user decision).** Gate inverted in `moe_cache.rs`:
+  `ext_c_on()` = `!std::env::var("MOE_EXT_C").is_ok_and(|x| x == "0")` — absence of the env means
+  ON; `MOE_EXT_C=0` opts out. Doc comments updated (`moe_cache.rs`, `run.rs`). Rebuilt: binary sha
+  `72377c4a80d2fab9…`, saved `~/xt-probes/bin-extc-default`. Main reloaded on it; `/proc/<pid>/exe`
+  verified. Canary (p-deep cold, main entry): `MOE_EXT_C: +39 slots (63.4 MiB)` eprintln live
+  **without env**, stats `slots 720/720`, misses 167 with per-layer counts identical to the gated-off
+  baseline, **TEXT IDENTICAL** (590 chars / finish=length / rounds=62). No yaml change needed. Route
+  (b) (explicit handoff copy) remains the documented hardening path if corruption ever appears at a
+  depth not covered here. Artifacts: `~/xt-probes/xt37-{c1,base}.{log,out}`, `xt37-adopt-deep.out`,
+  `bin-extc` (gated build, `63909b8b…`), yaml backup `.bak-xt37ab` restored (0 keys remain).
 
 ### XT38 — upstream merge fdb3d1f + 92cf572 (2026-12-11, **done — merged `06fece2`, build + smoke green**)
 
@@ -1396,6 +1441,14 @@ Results: `bench/results/levels-ten-20261211-084217.{md,jsonl}` (untracked). Medi
 
 **Status.** Script, workload and results are **untracked/uncommitted** (parallel-session artifact +
 this baseline record). No code changes from this run; main serving back on the flagged build, warm.
+
+**Post-adoption matrix (2026-12-11, `levels-ten-20261211-112955.{md,jsonl}`)** — first `ten` run on
+the XT42-default-ON build, doubling as the XT37 control-vs-extc A/B (84 records). The **control arm is
+the new reference control**: cold prefill +4.4…+6.3 % over the 084217 baseline across the ladder
+(short 3,254; long40k 2,876; long80k 2,874; long128k 2,629; long250k 2,233 tok/s), decode flat —
+the XT42 A/B signature confirmed in-matrix. XT37 was adopted default-ON right after (see XT37), so
+future control runs equal the old extc arm's config; the 112955 extc numbers are the first baseline
+of the new serving config (XT42-on + XT37-on).
 
 - **Correction (2026-12-11, later)**: the "~500 MiB desktop visible" figure quoted in
   `memory.rs` comments (2026-12-06) does **not** describe the current box — verified
@@ -1745,3 +1798,167 @@ the backlog; run the compliance housekeeping. All three done in one window.
   Fixing any of these means editing upstream tests or research fixtures — left alone, reported.
 * **Commits**: `session:` (XT42 default-ON + compliance code pass) and `docs:` (this record); pushed
   to the fork together with the earlier backlog.
+
+### XT50 — support 1M context (`--ctx 1048576`) (2026-12-11, **candidate — plan only**)
+
+Model metadata declares `context_length = 1048576` (GGUF, verified by header scan;
+no rope-scaling keys in first 1 MiB). Engine audit (2026-12-11) found exactly one
+hard gate and one real memory consequence; everything else is already sized by
+formula and tested to 1M (`crates/engine/tests/memory.rs` covers `kv_hot` at
+524288/1048576). Host RAM is 62 GiB — no pressure (GTT heap cap 31.28 GiB).
+
+**Phase 0 — the gate (trivial).** `crates/server/src/main.rs:77-78`: the `--ctx`
+parser whitelists {16384, 32768, 65536, 131072, 262144} and dies otherwise. Add
+524288 and 1048576; update help text (`args.rs:20`) and the `engine_worker.rs:20`
+doc comment. Nothing else asserts ctx magnitude (`cols.rs` needs ctx % 256 == 0;
+positions are u32).
+
+**Phase 1 — memory accounting audit (empirical, one load).** Two ctx-proportional
+terms were found:
+- *Prefill plan*: `attn_s` score buffer `round = max(rb·ctx, const)` grows
+  33.8 → 67.1 MiB at 1M, but attention family (~199 MiB) stays under the MoE family
+  (229.3 MiB), so `plan.bytes()` stays 419.4 MiB — pf_head unchanged. Verify from
+  the load memory report.
+- *Pooled indexer keys (the real cost)*: `bytes_hot` carries `(ctx/4)·128·2` pooled
+  bytes per cache × 11 caches = 185 MiB @262k → **738 MiB @1M (+553 MiB dyn_reserve)**.
+  A bigger reserve shrinks the weights device budget (`weights::load(plan_with_budget)`)
+  — expect either a smaller pool (~−340 slots) or a 5th spill layer (cf. XT4's
+  PF4096 probe). Load once on the test entry at `--ctx 1048576` and read the
+  registration/memory lines before deciding: accept, rebudget via
+  `MOE_TARGET_MIB`, or defer (bigger change) moving pooled keys to host.
+- Host side fits: KV history 2·ctx·544·11 ≈ 11.4 GiB ≤ GTT 31.28 GiB; RAM 62 GiB
+  alongside the 11.5 GiB locked n-gram table. Serving hot ring stays explicit
+  65,536 (`engine_worker.rs:153-159`), so shallow-limit/tier behaviour is unchanged.
+
+**Phase 2 — workloads.** Generate `long512k.txt` / `long1m.txt` by repeating
+`long250k.txt` with separators, trimmed to exact token counts via server
+`prompt_n` feedback (~3.65 MB text for 1M at the 449,725 B / 127,998 tok ratio).
+Add needle probes: unique fact + query at ~100k / 500k / 900k offsets.
+
+**Phase 3 — smoke ladder** (test entry, `bench/bench_levels.py` with `--ctx`):
+40k@1M-ctx (reserve/spill sanity vs 262k baseline) → 250k@1M (same prompt,
+isolates ctx-reserve effect) → 512k → 1M cold once (est. TTFT ~12–14 min;
+prefill ~1,200–1,450 tok/s extrapolated, decode ~150–175 tok/s from the O(depth)
+indexer-score term — the only unbounded per-token cost; everything else
+(ring/slots/scratch/top-k width) is depth-fixed).
+
+**Phase 4 — quality gate.** Needle retrieval at 100k/500k/900k depths + a
+coherence sample generated at ~1M, compared against the same content at 250k.
+Metadata claiming 1M is not proof of trained quality there; failure here stops
+the project regardless of timings.
+
+**Phase 5 — session ops at depth.** Warm-repeat resume, continuation, and
+park/unpark at 1M (`PARK_BUDGET_GIB=10` vs park copies 12.7 KB/pos → a full-depth
+park wants ~12.7 GB; expect eviction-to-checkpoint behaviour — verify it degrades
+gracefully, raise budget if host RAM allows).
+
+**Phase 6 — serving.** New swap entry at ctx 1048576 (safer than raising main in
+place), bench Table B rows, README context claims. Rollback = config only.
+
+**Files**: `crates/server/src/main.rs`, `args.rs`, `engine_worker.rs` (dyn_reserve
+audit), `bench/workloads/long512k.txt`, `long1m.txt`, `bench/bench_levels.py`
+(--ctx already threaded), `~/llama-swap/llama-swap.yaml`.
+
+- **Addendum — arbitrary ctx values (512k and anything in between), design only:**
+  replace the Phase 0 whitelist with a range rule, so every size on the curve is
+  first-class instead of adding discrete rungs:
+  - *Constraints found by audit*: `attn/record/cols.rs:49` asserts
+    `cache.ctx % 256 == 0` (the binding alignment); block size 4 and the 1024-cell
+    ring step divide 256-multiples; `kv_hot` asserts only on the *ring* (multiple of
+    1024, ≥ HOT_MIN) — serving fixes the ring at 65,536 for ctx > 65,536
+    (`engine_worker.rs:153-159`), which is alignment-safe at any ctx; `kv_slots`
+    (4096 above 65,536) and all reserve/plan formulas are already continuous in ctx.
+    Below/at 131,072 serving is tiered >65,536 and untiered ≤65,536 — both already
+    work at arbitrary sizes once the gate lifts.
+  - *Parser rule (`main.rs`)*: accept any integer N; effective ctx =
+    N rounded **down** to a multiple of 256, with a loud log line when rounding
+    changes the value (`--ctx 500000` → 499,712, reported n_ctx is the effective
+    one). Reject below 16,384 (after rounding) and above a sanity cap.
+  - *Cap*: the model config already parses the declared length
+    (`model/config.rs:126 context_train`, currently unused by server/engine).
+    Parser sanity cap 1,048,576 (this model's declared length, documented constant);
+    authoritative check at load in `engine_worker` against `w.cfg.context_train`
+    with a clear error — so a future model with a different declared length needs
+    no whitelist edit.
+  - *Load-time transparency*: when ctx > 262,144, log the pooled-key reserve delta
+    (+553 MiB at 1M, linear in ctx) alongside the existing registration line, so a
+    pool/spill change at an exotic ctx is attributable without a code read.
+  - *Tests*: parser tests (arbitrary values, rounding, bounds) in `args.rs`;
+    `memory.rs` formula cases at odd sizes (e.g. 400,128 / 777,216) — `kv_hot` and
+    host-bytes formulas are already ctx-generic and tested at 524288/1048576.
+  - *Validation*: one mid-curve point (e.g. 400,000 → 399,872) in the Phase 3
+    ladder proves arbitrary values take the same paths; 512k and 1M are then points
+    on a continuum, not separate code paths. No other engine change is needed for
+    graceful in-between sizes.
+
+### XT51 — shrink hot KV ring, grow MoE pool (2026-12-11, **candidate — independent of XT50**)
+
+- **Idea**: serving fixes the hot ring at 65,536 cells for ctx > 65,536
+  (`engine_worker.rs:153-159`). The ring sits on the flat part of its value curve
+  (selected cold blocks are covered by the fixed 4,096-block slot cache; the score
+  scan reads pooled keys separately), while pool slots sit on the steep part of the
+  XT6 miss curve. Trade ring cells for pool slots: `KV_HOT=32768` frees
+  ~392 MiB (32,768 cells × 544 B × 2 planes × 11 caches), reallocated to the pool
+  via `MOE_TARGET_MIB` (the XT29 C/E plumbing at `engine_worker.rs:178-186` already
+  raises the target by the freed bytes, keeping reserve and spill set constant):
+  ~680 → ~920 slots (the XT40 "C geometry" bound).
+- **Expected gains**: decode misses/DMA down along the XT6 steep curve at all
+  depths ≥64k; no change to spill set or load reserves.
+- **Expected costs**: shallow limit falls 63,488 → 30,720 — prompts in the 31–63k
+  band move from plain kernels to ring+slots+top-k forms (DC5 measured ~2% decode
+  cost for ring forms at depth; long40k shallow decode 221.8 tok/s is the visible
+  loss); more host-overflow in prefill → staging/promote first-touch traffic up
+  (~392 MiB extra promote DMA per cold request, ledger kv bucket). 16,384 ring
+  (another ~392 MiB / +240 slots) is the diminishing-returns limit — plain window
+  below 16k, first-touch promotion dominant.
+- **Test** (no code change): variant `KV_HOT=32768 MOE_TARGET_MIB=1400` in
+  `bench/bench_levels.py` (`--variants` needs a new entry, or env-only A/B on the
+  test entry), cold+warm at 40k/80k/128k/250k; compare decode tok/s, misses,
+  ledger kv/moe buckets vs control. Decision rule: adopt if deep decode gains
+  exceed the 31–63k band loss at serving-like prompt mix.
+- **Independence from XT50**: applicable at today's 262k serving config unchanged.
+  (Synergy if both land: at 1M the pooled-key reserve grows +553 MiB; a 32,768
+  ring offsets 392 MiB of it.)
+- **Files**: `crates/server/src/engine_worker.rs` (hot rule + `moe_target`),
+  `crates/engine/src/attn.rs` (`kv_hot`), swap yaml env (serving defaults).
+
+### XT52 — async checkpoint drain via device staging (2026-12-11, **candidate**)
+
+- **Problem**: checkpoints are synchronous. `Decoder::checkpoint`
+  (`crates/engine/src/decode/ckpt.rs:159`) copies the 66 MiB slot (GDN states +
+  PLE window + residual + raw-key rings) via one `gpu.once()` — batched within the
+  checkpoint, but the host spins on the fence until the device→host drain completes
+  (~8 ms at PCIe rates), after a `flush()`. Taken every 1,024 tokens in prefill
+  (`CKPT_EVERY`), that is ~2% of TTFT at 250k (~2 s of 112 s; p-deep `ckpt_ms`
+  588 ms in the timings field) — small per checkpoint, real in aggregate, and pure
+  host/GPU idle: nothing computes during the drain.
+- **Why not batch/parallelise naively**: checkpoints cannot be batched across
+  positions (live state mutates; each snapshot is taken at its moment), and
+  splitting parts across streams cannot beat the PCIe link the 66 MiB crosses.
+  The transfer is link-bound, not submission-bound.
+- **Design — async drain through device staging**:
+  1. Snapshot parts → a 66 MiB device staging buffer (intra-card copy, ~0.2 ms at
+     VRAM→VRAM rates) — the only synchronous step, after the existing `flush()`.
+  2. Drain staging → host slot buffer asynchronously on the dma_queue; prefill
+     resumes immediately.
+  3. Reuse rule: a fence/semaphore check before overwriting staging at the *next*
+     checkpoint (interval ~370 ms of prefill ≫ ~8 ms drain, so a single staging
+     buffer suffices; double-buffer only if lag is ever observed). Slot becomes
+     visible to `checkpoint_at`/restore only after its drain signal — restore paths
+     fence on the slot's signal.
+  - VRAM cost: 66 MiB staging ≈ 40 pool slots if carved from the pool budget, or
+    borrow prefill-scratch family space during prefill-phase checkpoints (dead
+    then); generation-phase checkpoints need it resident — simplest correct
+    version allocates it at load under the budget check.
+- **Cheaper knob (same trade, no new machinery)**: raise `CKPT_EVERY` 1024 → 4096:
+  4× fewer sync stalls (~1.5 s saved @250k) at the cost of up to +3,072 re-prefill
+  tokens on a future restore landing mid-gap. Fine for rarely-resumed serving;
+  wrong default for edit-heavy agent sessions — hence the staging design above.
+- **Expected gain**: most of the ~2% TTFT sync stall at long prompts (levels bench
+  cold prefill A/B; `ckpt_ms` per request in `timings` is the direct observable).
+  Zero effect on decode rounds (generation checkpoints are rare) and on text
+  (pure scheduling change; verify with the usual identical-text gate).
+- **Files**: `crates/engine/src/decode/ckpt.rs` (checkpoint/restore staging +
+  signal bookkeeping on `Slot`), `crates/gpu/src/exec.rs` (`submit_async`,
+  timeline semaphores — reuse the XT42 pattern), `crates/engine/src/spec/generate.rs`
+  (`CKPT_EVERY` knob if taken).
