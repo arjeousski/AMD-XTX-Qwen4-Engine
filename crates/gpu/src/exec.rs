@@ -361,8 +361,13 @@ impl Gpu {
         unsafe {
             self.device
                 .queue_submit(q, &[si], vk::Fence::null())
-                .ctx("vkQueueSubmit")
-        }
+                .ctx("vkQueueSubmit")?
+        };
+        // XT53: the buffer is now in flight without a fence — `Commands::drop` waits for
+        // device idle before freeing it if the caller never awaits the signal.
+        c.submitted
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     pub fn wait_semaphore(&self, sem: vk::Semaphore, value: u64) -> Result<()> {

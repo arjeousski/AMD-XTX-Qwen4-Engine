@@ -227,6 +227,7 @@ impl<'g> Recorder<'g> {
             timed: self.timed,
             n_dispatch: self.n_dispatch,
             n_barrier: self.n_barrier,
+            submitted: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -240,6 +241,9 @@ pub struct Commands<'g> {
     pub(crate) timed: bool,
     pub(crate) n_dispatch: usize,
     pub(crate) n_barrier: usize,
+    /// Set by [`Gpu::submit_async`] once the buffer is in flight without a fence;
+    /// [`Drop`] then waits for device idle before returning it to the pool (XT53).
+    pub(crate) submitted: std::sync::atomic::AtomicBool,
 }
 
 impl Commands<'_> {
@@ -255,6 +259,17 @@ impl Commands<'_> {
 
 impl Drop for Commands<'_> {
     fn drop(&mut self) {
+        if self.submitted.load(std::sync::atomic::Ordering::Acquire) {
+            // XT53: submitted via `submit_async` and dropped before the caller awaited
+            // the signal — the buffer may still be executing. Wait for the device so the
+            // pool cannot hand it to a recording that would overwrite in-flight work (the
+            // XT52 route-B device-lost class). Device-idle rather than a stored semaphore
+            // wait: the caller may already have destroyed the signal by drop time. This
+            // turns silent corruption into an observable stall on the misuse path.
+            unsafe {
+                let _ = self.gpu.device.device_wait_idle();
+            }
+        }
         unsafe {
             self.gpu
                 .device
