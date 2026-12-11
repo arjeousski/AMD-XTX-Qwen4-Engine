@@ -17,24 +17,26 @@ What was added, at a glance:
 
 - **Dynamic MoE VRAM budgeting** — fits the weights to a 20 GiB card by spilling the sparsest MoE layers (`[15, 19, 20, 24]`) to host memory.
 - **GPU expert cache for the spilled layers** (aged LFU) plus a shared KV/MoE slot pool with a 64K hot KV ring, keeping long contexts fast.
-- **Scratch-pool slot extension** (`MOE_SCRATCH_POOL=1`) — during decode the expert pool extends over two windows of the idle prefill scratch and the deep-KV slot planes move to the scratch tail, so the pool keeps its full slot count (~672) in both shallow and deep modes instead of shrinking with context depth.
+- **Scratch-pool slot extension** (`MOE_SCRATCH_POOL=1`) — during decode the expert pool extends over windows A/B of the idle prefill scratch, plus a default-ON window C (`MOE_EXT_C`, `=0` opts out) carved from the A/B gap that also cuts deep-context cache misses; the deep-KV slot planes move to the scratch tail, so the pool keeps its full slot count in both shallow and deep modes instead of shrinking with context depth.
 - **Prefill ring-keep** (`MOE_RING_KEEP=1`, on top of the scratch pool) — prefill's ring copies land directly in decode slot layout and the last two spilled layers (20/24) stay resident as cache slots after prefill: measured misses −48 % on a 79K-token deep run (322→167) and −11–28 % on mixed-topic payloads, with identical output text.
+- **Fine-grained ring-copy gating** (`MOE_SEM_FINE`, default ON; `=0` opts out) — per-chunk semaphores replace the single coarse gate around the ring copies: measured −5.5 % / −4.1 % prefill on 79K / 250K-token payloads, identical output text.
+- **Checkpoint interval knob** (`CKPT_EVERY`; serving sets 4096, code default 1024) — fewer 63 MiB checkpoint copies serialized on the compute queue: −40 % checkpoint time and −0.3–0.6 s session-path TTFT on deep workloads.
+- **Per-subsystem DMA ledger** (`DMA_LEDGER=0` opts out) — host↔device byte accounting (kv / prefill / moe / other) reported with every request.
 - **Ring-ahead prefill streaming** — overlaps host-to-device weight DMA with compute during prefill.
 - **Host PLE prefetch** and an opt-in chunked WMMA GDN path.
 - **Hybrid n-gram model layout** — the served UD-IQ4_XS file carries its 11.5 GB per-layer token-embedding (PLE) table in BF16 instead of IQ4_NL; the tensor census accepts both stock and hybrid layouts, so this branch loads a file stock builds refuse.
 
 Technical detail — the file-level changes, the VRAM/host layout diagram and the 65536-context KV-format comparison — lives in **[7900xt.md](7900xt.md)**.
 
-Speed with a full context at the serving config (`--ctx 262144 --kv q8 --spec 2 --mmproj`, plus llama-swap's env `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1 MOE_SCRATCH_POOL=1 MOE_RING_KEEP=1 PARK_BUDGET_GIB=10` — a bare start silently runs 1024-token chunks and is ~3.2× slower at depth; `bench/workloads/long128k.txt` and `long250k.txt`, 512 generated tokens (short: 200), `top_p=0.95, top_k=20, seed=1, cache_prompt=false`, `temp=1.0` (short: 0.6); measured at merged tip `06fece2` (upstream `92cf572`) on 2026-12-11 with `bench/bench_7900xt.py` under the scratch-pool/ring-keep serving defaults — results in `bench/results/7900xt-06fece2-*postmerge92cf572-*`):
+Speed with a full context at the serving config (`--ctx 262144 --kv q8 --spec 2 --mmproj`, plus llama-swap's env `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1 MOE_SCRATCH_POOL=1 MOE_RING_KEEP=1 PARK_BUDGET_GIB=10 CKPT_EVERY=4096` — a bare start silently runs 1024-token chunks and is ~3.2× slower at depth; `bench/workloads/long128k.txt` and `long250k.txt`, 512 generated tokens (short: 200), `top_p=0.95, top_k=20, seed=1, cache_prompt=false`, `temp=1.0` (short: 0.6); medians of 2 interleaved cold sessions with `bench/bench_levels.py` (`ten` profile, control variant) at the current tip on 2026-12-11, including window C and fine ring gating (both default-ON) — results in `bench/results/levels-ten-20261211-131840.{md,jsonl}`):
 
 | Workload | Server context | MoeCache | Prefill | Decode | Time to first token |
 | --- | --- | --- | --- | --- | --- |
-| short (1,923 tokens) | 262144 | 681 slots (4 layers) | 3,212.6 tok/s | 191.2 tok/s | 0.6 s |
-| long128k (127,998 tokens) | 131072 | hot ring 64K + 739 slots (4 layers) | 2,601.6 tok/s | 206.9 tok/s | 49.2 s |
-| long128k (127,998 tokens) | 262144 | 681 slots (4 layers) | 2,604.3 tok/s | 200.1 tok/s | 49.2 s |
-| long250k (249,978 tokens) | 262144 | 681 slots (4 layers) | 2,230.6 tok/s | 193.8 tok/s | 112.1 s |
+| short (1,923 tokens) | 262144 | ~720 slots (4 layers) | 3,277.6 tok/s | 208.9 tok/s | 0.6 s |
+| long128k (127,998 tokens) | 262144 | ~720 slots (4 layers) | 2,650.8 tok/s | 220.8 tok/s | 48.3 s |
+| long250k (249,978 tokens) | 262144 | ~720 slots (4 layers) | 2,253.9 tok/s | 204.5 tok/s | 110.9 s |
 
-Single-run numbers; decode varies ±2–5 % run-to-run on this box, and identical binaries have re-measured up to ~8 % (decode) / ~5 % (prefill) apart across sessions — treat each row as a single draw.
+Slot counts are the pool + scratch-extension total at load (±2 jitter); the earlier 131072-context row is dropped pending a re-measure under the levels harness. Medians of n=2 cold sessions; per-session ranges are in the results file (harness drift ≤0.3 % on long prefill; identical binaries have still re-measured up to ~8 % decode / ~5 % prefill apart across ad-hoc single sessions — prefer the interleaved harness for comparisons). Which allocations are live during prefill vs decode — the prefill scratch doubles as decode slot extension — is detailed in `7900xt.md`.
 
 ## Credits and licence
 

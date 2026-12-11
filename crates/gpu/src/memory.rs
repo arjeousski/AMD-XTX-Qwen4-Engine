@@ -34,7 +34,11 @@ impl Gpu {
         // that sits in the window (measured 2026-12-06: budget = size − 1,663 MiB with a desktop holding
         // 1,627–1,663 MiB of which 502 visible; the window's own budget was size − 503 MiB). Our
         // device-heap memory cannot be placed in the window, so that part is not competing for it: give
-        // it back. Keeps [`DEVICE_KEEP`] and the whole of the others' invisible use.
+        // it back. Keeps [`DEVICE_KEEP`] and the whole of the others' invisible use. (Correction
+        // 2026-12-11: on the current engine box the heaps are merged — full-VRAM aperture, see
+        // [`Heap::Bar`] — so this branch is inert (`bi == hi`); the Dec 6 "desktop" attribution
+        // above is stale, the box is shell-only with no compositor (verified via /dev/dri
+        // holders), and the window-stranding reasoning behind XT41 does not apply there.)
         if heap == Heap::Device
             && let Ok(bi) = self.heap_index(Heap::Bar)
             && bi as usize != hi
@@ -47,7 +51,8 @@ impl Gpu {
             // lands in GTT and radv still reports the same "free" (L6 probe, 2026-12-07: free stayed at
             // 0.82–0.99 GiB while 0.9 GiB went to GTT). The kernel's counters do not move with our
             // usage: cap the budget at our usage plus the invisible VRAM nobody holds. At load both
-            // agree (21.92 GiB free each with the desktop at 1.75 GiB, 0.69 of it visible).
+            // agree (21.92 GiB free each with the desktop at 1.75 GiB, 0.69 of it visible;
+            // machine state has since changed — shell-only, full aperture — see Heap::Bar).
             if let Some(free) = self.vram_invisible_free() {
                 budget = budget.min(b.heap_usage[hi] + free);
             }
@@ -60,7 +65,8 @@ impl Gpu {
     }
 
     /// Unused VRAM outside the host-visible window, from the kernel's counters (`mem_info_vram_*`
-    /// in sysfs); `None` if they cannot be read.
+    /// in sysfs); `None` if they cannot be read. On a full-aperture machine (visible == total,
+    /// as on the engine box since before 2026-12-11) this is ~0 and the caller branch inert.
     pub fn vram_invisible_free(&self) -> Option<u64> {
         let dir = self.sysfs.as_ref()?;
         let rd = |f: &str| -> Option<u64> {

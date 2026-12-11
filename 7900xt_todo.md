@@ -99,6 +99,9 @@ High-level log of every XT probe; detail and method notes live in the entries be
   text IDENTICAL everywhere — the default form is already optimal; a load-time autotuner's ceiling
   ≈ 0. **The XT35 grab-bag is fully closed.** See XT48.
 
+- **XT50** 1M-context support (2026-12-11, **plan only**): the GGUF declares `context_length` 1048576 (verified by header scan); the only hard gate is the `--ctx` whitelist in `main.rs`. Arbitrary sizes are the design (round down to a multiple of 256 — the `cols.rs` assert — capped by the model's declared length): every size formula is already continuous in ctx. The one real cost at 1M is pooled indexer keys (+553 MiB reserve vs 262k), which squeezes pool/spill — measure at load before adopting. See XT50 (incl. arbitrary-ctx addendum).
+- **XT53** harden `Commands::drop` vs in-flight async submission (2026-12-11, **candidate — safety**): `Drop` frees the command buffer to the pool unconditionally; dropping a still-executing `submit_async` buffer corrupts the next recording (device lost — found via XT52 route B's first build). Fix in the gpu crate: track submitted state, wait on drop only when submitted-unawaited. See XT53.
+
 ## Open
 
 - [x] XT3 `host` **`round_profile` fidelity — fixed 2026-12-10 (uncommitted).** Align the example's reserve / MoeCache
@@ -2180,3 +2183,24 @@ appends through a chunk from 24 cells, opt-in `--preload`, needle retrieval suit
     recovers no wall time (re-confirmed here), fewer copies does. **A alone dominates combo for
     serving** — same TTFT win without B’s cache cost.
   - Identity proxies: 0 mismatches across all (workload, session) groups; decode flat in all arms.
+
+### XT53 — harden `Commands::drop` against in-flight async submission (2026-12-11, **candidate — safety**)
+
+- **Hazard** (found via XT52 Route B's first build, `device lost … WRITE_INVALID`):
+  `impl Drop for Commands` (`crates/gpu/src/record.rs:256`) unconditionally returns
+  the command buffer to the pool via `free_command_buffers`. If the buffer was
+  submitted async (`submit_async`) and is still executing, the next recording can
+  overwrite in-flight work → corrupted dispatch → device lost. XT52's locally-held
+  `ckpt_cmds` avoids it by construction; XT42's ring path is immune only by accident
+  (chunks held in a Vec until all semaphore waits complete). Every future async
+  caller (XT35 grab-bag items are all async-shaped) re-rolls this dice.
+- **Fix shape** (gpu crate, ~15 lines): track submitted state on `Commands`; drop
+  waits for completion only when submitted-but-unawaited (slow on the misuse path,
+  correct always), or debug-panics + release-leaks. Prefer wait-on-drop: converts a
+  device-losing corruption class into an observable performance bug.
+- **Audit scope**: all `submit_async` call sites — `decode/prefill/run.rs`
+  (XT42 ring, currently safe), `decode/ckpt.rs` (Route B drain, locally fixed),
+  `gpu/examples/dma_probe.rs` (example-only). After the fix, the `ckpt_cmds`
+  hold-until-fence workaround can be simplified to a plain drop.
+- **Files**: `crates/gpu/src/record.rs` (Drop + submitted flag),
+  `crates/gpu/src/exec.rs` (`submit_async` marking), callers above.

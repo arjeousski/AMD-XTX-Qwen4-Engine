@@ -50,9 +50,12 @@ pub fn gib(b: u64) -> f64 {
 /// Which memory a buffer lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Heap {
-    /// Device-local, not host visible (the 23 GiB heap). Weights, KV, state, scratch.
+    /// Device-local, not host visible (the full-VRAM heap on the engine box). Weights, KV, state, scratch.
     Device,
-    /// Device-local and host-visible (1 GiB BAR, no Resizable BAR on this machine). Mapped, coherent.
+    /// Device-local and host-visible. Mapped, coherent. (On the engine box the
+    /// aperture is full-VRAM sized — BAR0 32 GiB, visible == total VRAM, a single
+    /// device-local heap (verified 2026-12-11) — so Bar and Device draw on the same
+    /// heap budget there; the 1 GiB window is the no-Resizable-BAR case.)
     Bar,
     /// Host memory (GTT), host-visible, cached, coherent. Staging and read-back.
     Host,
