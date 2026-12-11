@@ -69,6 +69,10 @@ High-level log of every XT probe; detail and method notes live in the entries be
   matrix (84 records, control vs extc): real-text cold misses −5…−27 % (long40k 434→315, DMA
   705→512 MiB), short/warm repeats → 0; speed-neutral, text + promotions intact. p-deep alone showed
   nothing (synthetic payload — no eviction pressure). `MOE_EXT_C=0` opts out. See XT37.
+- **XT51** shrink hot KV ring / grow MoE pool (2026-12-11): **measured — REJECTED.** Pool
+  720→950 slots cut misses at every depth ≥40k (warm repeats → 0) but decode stayed flat at
+  250k while prefill fell −9.8…−12.5 % (TTFT +14 % at 250k, non-overlapping ranges). Serving
+  unchanged (`KV_HOT` unset → 65536). See XT51.
 - **XT48** GEMM form landscape sweep (2026-12-11, closes XT35 item 6): **measured — flat, no
   autotuning**. Zero-build env sweep of the F15 form space on cold p-deep (one config per load):
   all seven single-axis variants (wm2/4/8, ahead4/8, xrows1, expw1) are −0.3…−0.6 % vs default and
@@ -1891,7 +1895,7 @@ audit), `bench/workloads/long512k.txt`, `long1m.txt`, `bench/bench_levels.py`
     on a continuum, not separate code paths. No other engine change is needed for
     graceful in-between sizes.
 
-### XT51 — shrink hot KV ring, grow MoE pool (2026-12-11, **candidate — independent of XT50**)
+### XT51 — shrink hot KV ring, grow MoE pool (2026-12-11; **measured — REJECTED**, serving unchanged)
 
 - **Idea**: serving fixes the hot ring at 65,536 cells for ctx > 65,536
   (`engine_worker.rs:153-159`). The ring sits on the flat part of its value curve
@@ -1921,6 +1925,33 @@ audit), `bench/workloads/long512k.txt`, `long1m.txt`, `bench/bench_levels.py`
   ring offsets 392 MiB of it.)
 - **Files**: `crates/server/src/engine_worker.rs` (hot rule + `moe_target`),
   `crates/engine/src/attn.rs` (`kv_hot`), swap yaml env (serving defaults).
+- **Measured (2026-12-11, `bench_levels.py ten --variants control,kvhalf`, 84 records, results
+  `bench/results/levels-ten-20261211-121650.{md,jsonl}`): REJECTED — the prefill cost at depth
+  outweighs a decode side that is flat-to-modest.** Geometry worked as designed: pool 578→808,
+  total 720→950 slots (+32 %), spill set / KV slots 4096 / ring 2 unchanged, C window on in both
+  arms. Misses fell at every depth ≥40k (cold 314→273, 365→295, 322→286, 283→272; warm-repeat
+  misses → **0** at all depths, cell medians 85/59/41→0; long250k warm cell 164→136) but
+  **decode stayed flat where it matters**: long250k cold 202.0→201.3 tok/s (per-record dig:
+  med_ms, trunk_wait and acceptance identical — the −4 % misses were already mostly hidden);
+  long40k/long128k cold +4–5 % at n=2 (weak evidence — see artifact note). The decisive cost is
+  **prefill**: long80k −9.8 %, long128k −11.8 %, long250k −12.5 % (2,230→1,952 tok/s; TTFT
+  112→128 s, +14 %) with **non-overlapping n=2 ranges** — 30–40× the harness drift band.
+  Mechanism: the hot ring holds recent-KV residency for chunked prefill attention at depth;
+  halving it moves those reads off the VRAM ring. The predicted promote-DMA cost did NOT
+  materialize (ledger kv identical, 2,852=2,852 MiB) — the wall cost is the ring-read path, not
+  staging traffic. Decision rule fails: flat deep decode gains cannot outweigh any loss, and the
+  rule did not anticipate this prefill cost at all.
+- **Artifact note (do not misread)**: short/cold decode appeared −6.9 % (median 209.4→194.9) but
+  the per-record dig shows session-0 kvhalf slightly FASTER (+1.2 %) and session-1 kvhalf −11 %
+  with clean within-phase trunk_wait (+11 %) — an environmental effect on one phase, not a
+  geometry cost. Small-n cold decode deltas are suspect; trust warm cells (n=6) and prefill
+  (drift ≤0.3 % by design).
+- **Disposition**: serving unchanged (`KV_HOT` unset → 65536; the variant only ever ran in
+  harness-spawned servers, main was unloaded for the window and reloaded after). The `kvhalf`
+  variant line stays in bench_levels.py for reference/retest. If revisited: ring size couples
+  prefill and decode residency — any retry must measure TTFT, not just decode, and a plausible
+  shape is keeping the 64K ring while growing the pool from elsewhere (the zero-sum 20 GiB card
+  has no free capacity; XT4 already established this).
 
 ### XT52 — async checkpoint drain via device staging (2026-12-11, **candidate**)
 
