@@ -106,6 +106,7 @@ High-level log of every XT probe; detail and method notes live in the entries be
 
 - **XT50** 1M-context support (2026-12-11, **plan only**): the GGUF declares `context_length` 1048576 (verified by header scan); the only hard gate is the `--ctx` whitelist in `main.rs`. Arbitrary sizes are the design (round down to a multiple of 256 — the `cols.rs` assert — capped by the model's declared length): every size formula is already continuous in ctx. The one real cost at 1M is pooled indexer keys (+553 MiB reserve vs 262k), which squeezes pool/spill — measure at load before adopting. See XT50 (incl. arbitrary-ctx addendum).
 - **XT53** harden `Commands::drop` vs in-flight async submission (2026-12-11, **done — built + verified**): `Drop` frees the command buffer to the pool unconditionally; dropping a still-executing `submit_async` buffer corrupts the next recording (device lost — found via XT52 route B's first build). Implemented: a `submitted` AtomicBool marked by `submit_async`; Drop does `device_wait_idle` before freeing when set (the awaited/unawaited distinction needs caller cooperation, and the signal-semaphore variant is unsafe — run.rs destroys the sems before dropping chunks). p-deep TEXT IDENTICAL; tests 144/3 unchanged. The same window's apparent crash loop was probe misrouting (test-entry payloads), not XT53. See XT53.
+- **Settings-sensitivity sweep** (2026-12-11): the reported "slower" feeling after the day's changes (merge `28f0712`, `CKPT_EVERY=4096` adoption, XT53) was investigated with a 3-config ladder on long128k — current+4096 / current-default / pre-merge `60ff35a1` — cold first, then cold+warm+warm+tool-call per config. **No regression**: cold prefill/TTFT flat within ±0.6 %, warm TTFT 49 s -> 23-28 ms (full prefix hit), tool calls healthy on all three binaries; `CKPT_EVERY=4096` confirmed (cold ckpt work 887 -> 609 ms, n 64 -> 33). Cross-session decode variance (+-8-13 %) remains the likelier explanation for the impression. See the sweep section.
 
 ## Open
 
@@ -2292,3 +2293,283 @@ the window and restored healthy afterwards):
   rejected/diagnostic knobs (`KV_HOT`, `KV_SLOTS`, `MOE_SLOTS_MAX`, `MOE_SPILL_FORCE`,
   `PF_TRACE`), each with default, semantics and measured verdict, plus the serving CLI flags.
   The README technical-detail pointer was updated to match.
+
+### Settings-sensitivity sweep (2026-12-11) — did the day's changes slow the server?
+
+- **Motivation**: user impression that serving got slower after the day's changes (upstream
+  merge `28f0712`, `CKPT_EVERY=4096` adoption, XT53 drop hardening). Two standalone-server
+  windows at tip `8abfcc9`, main unloaded for each, identical serving env (`PF_MAX_TOK=2048`,
+  `PF_F16=1`, `PF_ATTN_WMMA=1`, `PARK_BUDGET_GIB=10`, `MOE_SCRATCH_POOL=1`, `MOE_RING_KEEP=1`,
+  jemalloc preload), long128k (127,998 prompt tokens):
+  - **Sweep 1** (cold, `cache_prompt:false`, `bench_7900xt.py`, one pass per config):
+    R1 current+4096 — 2,650.7 prefill / 220.3 decode / TTFT 48.32 s; R2 current default-1024 —
+    2,659.1 / 219.6 / 48.17 s; R3 pre-merge `60ff35a1`+4096 — 2,643.4 / 217.9 / 48.45 s.
+    All within noise -> no regression.
+  - **Sweep 2** (cold+warm+warm+tool per config, `cache_prompt` default-on): cold prefill
+    R1 2,603.1 / R2 2,586.9 / R3 2,615.4 tok/s, TTFT 49.2 / 49.5 / 49.0 s — flat. **Warm
+    resends: TTFT 49 s -> 22.6-28.5 ms** (`cache_n` 127,997, full prefix hit), warm decode
+    211-231 tok/s on all configs. **Tool call** (forced system+tools, `get_weather`, temp 0):
+    correct `tool_calls` on all three binaries; cold TTFT 0.6-1.1 s dominated by a park/swap
+    cycle (`swap_ms` 317-771), warm 19 ms / 270-294 tok/s.
+- **`CKPT_EVERY=4096` confirmed on cold deep prefill**: R2 (default) writes ckpt_n 64 /
+  ckpt_ms 887 vs R1's 33 / 609 (-31 %) — consistent with the XT52 matrix; wall impact at
+  128K is ~0.3-0.6 s (noise-adjacent here, clearer at 250K in the XT52 windows).
+- **Merge #3 + XT53 (R3 vs R1)**: flat on every axis; cosmetic diffs only — R3's prompt is
+  13 tokens shorter (template/header handling) and it lacks the `prefix_n` timing field.
+- **Verdict**: no regression from the day's settings or code. The "slower" impression is most
+  likely cross-session decode variance — the same binary lineage measured 192.6 and 220.3
+  tok/s on long128k in different sessions the same day.
+- **Probe-method note**: a standalone `amd-engine-server` binds HTTP early but **defers the
+  model load until the first request** — `/health` `"loaded":true` never matches while idle
+  (a 300 s readiness wait burned all three configs on the first sweep2 attempt). Readiness =
+  `"status"` grep + a tiny warmup request; the load then completes in ~5 s on warm page cache.
+- **Files**: `bench/results/7900xt-8abfcc9-*-sweep-*` (sweep 1) and
+  `bench/results/7900xt-8abfcc9-*-sweep2-*.json` (sweep 2 probe dumps, copied from
+  `~/xt-probes`) — committed; server logs `~/xt-probes/sweep2-*.log`.
+
+### N-gram (PLE) BF16 facts + lookup-cost measurement (2026-12-11)
+
+- User question "where does the BF16 n-gram get converted to Q4" — **nowhere, it never is**:
+  the serving model's part-2 is a symlink to `~/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S/ngram/
+  Qwen4-35B-A3B-ngram-BF16.gguf`; loaded as-is (`load.rs:146`), HOST_ONLY (`weights.rs:17`),
+  mlock-locked; the only conversion is at lookup time, row-wise BF16->f32 (`ple.rs:63/68` ->
+  type-dispatched `quant::dequantize_rows_into`). IQ4_NL is the *stock* UD-IQ4_XS layout for
+  this tensor and **no stock part-2 exists on this box**; the only future Q4 entry point would
+  be XT32 (parked, never built).
+- **Footprint**: `VmLck` of the live server = 40,000,900 kB ~ **38.1 GiB locked** — file
+  arithmetic matches exactly (160,003,584 rows x 128 dims x 2 B = 40.96 GB). A stock IQ4_NL
+  table would be ~11.5 GiB, so the hybrid costs ~26.6 GiB more host RAM (server RSS ~40 GB is
+  nearly all table; ~14 GiB available on the 62 GiB host). **The `7900xt.md` memory diagram's
+  "PLE n-gram table 11.5 GiB mlock-locked" is the IQ4_NL size — wrong for the current BF16
+  file** (flagged to the user; that section belongs to the parallel session).
+- **Lookup cost, zero-build**: live `timings.host_us` on main: **ple = 6.3 us/round out of
+  12,400 us (0.05 %)**; rounds are ~99.6 % GPU-bound. A BF16-vs-IQ4_NL perf A/B is not
+  warranted (and impossible on-box without a stock file) — even a 10x slower IQ4_NL decode
+  would add ~0.5 % to a round. The real trade-off is host-RAM headroom (park budget, any
+  future XT9 concurrency work).
+
+### XT54 — split plan: upstream PRs by theme (2026-12-11, **plan only, nothing submitted**)
+
+Inventory: 90 fork-only commits vs upstream tip `28f0712` (none of the XT commits
+are in upstream; PR#1/#3 landed in our fork / took only the cache-prompts fix).
+Upstream gates on `check.sh` (fmt/clippy/lint-lines; dfab150 already paid most of
+that debt on our side). Order below = suggested submission order: independent
+small wins first (build goodwill, validate process), foundation next, dependent
+optimizations last. Per-PR mechanics: branch from upstream tip at submission
+time, cherry-pick theme commits (keep authorship, no squash), resolve conflicts
+in the hot files (`moe_cache.rs`, `prefill/run.rs`, `decode/build.rs`,
+`engine_worker.rs`), `check.sh` + workspace tests green, identical-text gate
+where the change touches numerics, bench numbers from this 7900 XT box labelled
+as such in the PR body.
+
+**Wave 0 — independent small wins (submit first, minimal conflict surface):**
+- **PR-1 Commands::drop hardening** (XT53, `a9ffae7`): gpu-crate safety fix,
+  ~15 lines + test. Easiest accept; protects all future async callers upstream too.
+- **PR-2 PARK_BUDGET_GIB knob** (`7ade7bc`): one const → env override + test
+  adaptation in `session.rs`. Tiny.
+- **PR-3 CKPT_EVERY env knob** (XT52 route A part of `7d651fc`): serving-side
+  interval override in `request.rs`. Tiny; exclude the route-B async drain hunks
+  from this PR (separate, parked — see below).
+- **PR-4 pf_head exact reserve** (XT34 part of `24412a8`): replace magic constants
+  with the computed reserve (plan + PLE/pstep + shortlist + tower margin).
+  Bugfix-shaped; benefits the 24 GiB card too. Conflicts confined to `build.rs`.
+- **PR-5 PLE parallel prefetch** (`d72febd`): isolated perf fix (4-thread prefetch
+  of the 11.5 GB table, allocation-free gather).
+- **PR-6 Hybrid n-gram census** (`0f52208` on `b990b29`): loader accepts the BF16
+  n-gram layout alongside stock. Frame as loader robustness.
+- **PR-7 DMA ledger** (XT39, `91e78b5`): pure instrumentation, `DMA_LEDGER=0`
+  opt-out already present. (May be maintainer-no if they don't want counters;
+  cheap to propose.)
+
+**Wave 1 — foundation (the 20 GiB support core; expect discussion):**
+- **PR-8 Dynamic VRAM budgeting + sparsest-layer spill + dyn_reserve**
+  (`1d54926`, `45b4ba4`, `df3023c`, `5bb5af3`): frame generically — fit MoE layers
+  to *measured* free VRAM with a target knob, works on 24 GiB too. Largest
+  conflict surface (`weights.rs`, `engine_worker.rs`); submit with XT measurements
+  and note the XTX effect (fewer/no spilled layers there).
+- **PR-9 Aged-LFU MoE cache** (`01c34d7` + kernels): depends on PR-8's spill set.
+- **PR-10 Shared KV-slot/MoE pool sizing** (`40337f4`): depends PR-8/9.
+
+**Wave 2 — optimizations on the foundation:**
+- **PR-11 Prefill ring on the MoE pool + fine gating** (`0fe18be`, XT42
+  `5206df2`/`dfab150` hunks): ring borrows pool slots; per-layer semaphore
+  signalling. Depends PR-9/10.
+- **PR-12 Scratch-pool extension + window B + window C** (`ceb8435`, XT33 part,
+  `11776e9`): env-gated (`MOE_SCRATCH_POOL`, `MOE_EXT_C`) so upstream defaults
+  stay safe; depends PR-9/11.
+- **PR-13 Ring-keep** (XT30 part of `24412a8`): depends PR-12.
+- **PR-14 WMMA GDN opt-in kernels** (`148a3ea`): env-gated (`PF_GDN_WMMA`),
+  mostly additive files; independent of the above, can go in Wave 0/1 by appetite.
+
+**Wave 3 — tooling and docs (after the code they reference lands):**
+- **PR-15 Bench harness** (`bench_7900xt.py`, `bench_levels.py`): scripts +
+  protocol note aligned to upstream `bench/PROTOCOL.md`; no result-file dumps
+  (or one baseline table) to keep the PR reviewable.
+- **PR-16 Docs**: README 7900 XT section + `7900xt.md` technical doc, numbers
+  re-verified against the PR-merged tip.
+
+**Keep fork-only (do not PR):**
+- `7900xt_todo.md` (2,294-line internal tracker), `*.bak-*` files, probe scripts
+  in `~/xt-probes` (box-local by design).
+- XT28 unified-arena experiment code (gated `MOE_UNIFY_ARENA`, corrupts ≥519 tok —
+  never presentable upstream; strip hunks if a theme branch touches the same lines).
+- XT31 preload (parked negative; gated code present in `24412a8` — exclude hunks).
+- XT52 route-B async drain (`CKPT_ASYNC=1`): parked on measurements (slot tax,
+  wall-flat); exclude initially, revisit only if requested.
+- Benchmark result JSON/MD sprawl: include at most the baseline tables attached
+  to their feature PRs; the archive stays fork-side.
+- The compliance fmt pass (`dfab150` minus the XT42 flip): fold `cargo fmt` into
+  each PR branch instead of a standalone formatting PR upstream will not want.
+
+**Risks / expectations**: single-maintainer repo with sync-style commits; PR#3
+(cache-prompts-fix) is the precedent that branch PRs are taken. Wave 1 may be
+rejected as out of scope for the 24 GiB XTX focus — fallback is Waves 0+2 generic
+wins (XT53, XT34, XT39, PLE, census, ring-keep/scratch-pool) landing upstream
+while the 20 GiB budgeting stays fork-side. Defaults audit per PR: most XT
+features are env-gated in code already (swap yaml enables them), which maps
+cleanly onto upstream's opt-in pattern; the default-ON trio (XT37 window C,
+XT42 fine gating, XT53 drop guard) needs explicit justification in PR text
+(window C and XT42 are measured-positive with identical text; XT53 is a safety
+fix with no behaviour change on correct callers).
+
+### XT55 — `--vram-cap-mib`: simulate a smaller card (2026-12-11, **candidate**)
+
+- **Idea**: cap the VRAM the engine believes exists, so a 24 GiB card can
+  reproduce the 20 GiB XT geometry (spill set, pool slots, reserves) for testing
+  our code — and a 16 GiB card (7800 XT, cap 16384) can test beyond it. This is
+  also the enabler that makes XT54's PRs benchmark-reproducible by upstream on
+  their XTX with one flag.
+- **Design** (single choke point): `--vram-cap-mib N` server arg (+ env
+  `AMD_ENGINE_VRAM_CAP_MIB` fallback), stored via a `OnceLock` setter like
+  `select_device` (`gpu/src/pick.rs`). In `Gpu::budget()` (`gpu/src/memory.rs`),
+  per heap: `size_capped = min(size, cap)`, `budget -= (size - size_capped)`
+  (floor 0). Every sizing decision already flows through `budget()`:
+  `weights.rs:326` placement free, `moe_cache.rs:268` pool sizing,
+  `memory.rs:88` `check_budget` allocation gate, `tower.rs:56` vision check.
+  `dyn_reserve` needs no change (it is a reserve amount checked against the
+  capped free). Host/GTT heap untouched. Cap ≥ card size is a no-op; cap below
+  other processes' usage floors free at 0 → clean `OutOfBudget` load failure.
+  One log line at load (`VRAM cap N MiB (card M): simulating smaller card`);
+  the memory report prints capped numbers automatically.
+- **Verify**: on this box cap to 18 GiB → spill set grows / pool shrinks exactly
+  as the XT6/XT4 geometry predicts; cap 20480 on a 24 GiB card reproduces the
+  `[15,19,20,24]` + ~720-slot registration (cannot test here — needs an XTX;
+  note as upstream-side validation in the PR). Unit test: budget arithmetic with
+  a fake cap vs uncapped.
+- **Files**: `crates/gpu/src/memory.rs` (budget cap), `crates/gpu/src/pick.rs`
+  (setter pattern), `crates/server/src/main.rs` + `args.rs` (flag + help),
+  `crates/server/src/engine_worker.rs` (log line at load).
+- **Placement in XT54**: Wave 0 (generic, small, de-risks every later PR's
+  benchmarking story).
+
+- **Delivery plan** (XT55, added 2026-12-11):
+  1. *Branch*: `pr/vram-cap` off upstream tip (`28f0712` or newer at start time)
+     on the fork; cherry-pick-free (fresh implementation against upstream code —
+     `budget()` there is pre-merge with ours, so port the arithmetic, don't replay
+     XT-delta commits; keep the `bi == hi` correction behaviour intact).
+  2. *Implement* (2 commits, upstream sync style):
+     - `gpu: simulate a smaller card via --vram-cap-mib budget cap` —
+       `OnceLock` cap setter in `pick.rs` (mirroring `select_device`), cap
+       arithmetic in `budget()` (`memory.rs`), unit test with a fake cap
+       (budget/size/free arithmetic both branches: cap > size no-op, cap < size
+       phantom-subtracts, floor at 0).
+     - `server: --vram-cap-mib flag` — `main.rs` parse + `args.rs` help text,
+       load-time log line in `engine_worker.rs`; env fallback
+       `AMD_ENGINE_VRAM_CAP_MIB` consistent with existing knobs.
+  3. *Verify here* (XT box, test entry): cap 18432 → registration shows the
+     predicted extra spill / smaller pool vs uncapped; cap 20480 on this 20 GiB
+     card → byte-identical registration to uncapped (no-op path); cap 8192 →
+     clean `OutOfBudget` load failure (no panic/hang); `cargo test` workspace +
+     `check.sh` green on the PR branch.
+  4. *PR body*: motivation (reproduce 20 GiB geometry on 24 GiB cards; test
+     16 GiB cards), semantics table (cap vs card size), edge cases (others'
+     usage → floor 0 → existing error path; Host/GTT untouched; `DEVICE_KEEP`
+     still stacks), XT-box evidence from step 3, and reproduction commands for
+     XTX verification (`--vram-cap-mib 20480` → expect `[15,19,20,24]` + ~720
+     slots at ctx 262144 q8). Link XT54 wave placement.
+  5. *Rollout*: flag defaults off (`None`) → zero behaviour change when unset;
+     no swap-yaml change required on this box (opt-in per profile). Rollback =
+     don't merge / drop branch; no state migration involved.
+  6. *Sequencing*: land before XT54 PR-8 (budgeting) so upstream can reproduce
+     XT geometry when reviewing it; independent of all other waves.
+
+### XT56 — delivery plan: upstream-ing the branch (XT54 waves + XT55) (2026-12-11, **plan**)
+
+Goal: land the fork's work on upstream `master` (`Maggus407/AMD-XTX-Qwen4-Engine`)
+in reviewable waves, shrinking the fork-only delta to the irreducible XT-specific
+remainder (7900xt_todo.md, probe artifacts, any Wave-1 pieces upstream declines).
+End state: every Wave 0/2 item merged upstream; fork branch = thin XT config/docs
+layer rebased on upstream, or empty if everything lands.
+
+**Sequencing** (XT55 first — it is the verification tool for everything after):
+```
+XT55 vram-cap ──▶ Wave 0 independent wins ──▶ Wave 1 foundation ──▶ Wave 2 opts
+   (PR-0)            PR-1..PR-7                 PR-8/9/10            PR-11..14
+                                                              │
+                                          Wave 3 tooling/docs (PR-15/16) after code lands
+```
+- **PR-0 (XT55)** `--vram-cap-mib`: lands first; from then on upstream-side
+  verification of XT geometry is one flag (`--vram-cap-mib 20480`).
+- **Wave 0** (XT54 PR-1..7 minus budgeting): drop-hardening, park-budget knob,
+  CKPT_EVERY knob, pf_head exact reserve, PLE prefetch, hybrid census, DMA
+  ledger. Independent of each other; submit in the listed order, one PR open
+  per theme at a time if the maintainer prefers small queues.
+- **Wave 1** (PR-8 budgeting/spill → PR-9 aged-LFU cache → PR-10 shared pool):
+  strictly sequential; each needs the previous merged (or a stacked PR branch
+  based on the previous *fork* PR branch if the maintainer stacks reviews).
+- **Wave 2** (PR-11 ring-on-pool + fine gating → PR-12 scratch-pool/windows →
+  PR-13 ring-keep; PR-14 WMMA GDN anytime after Wave 1 starts): sequential
+  stack on Wave 1.
+- **Wave 3** (PR-15 bench harness, PR-16 docs): after the code they reference
+  is upstream, so numbers/docs match the merged tip.
+
+**Mechanics (per PR):**
+1. Branch `pr/<theme>` from upstream tip at submission time on the fork;
+   implement by cherry-pick/port of the theme's fork commits (authorship kept;
+   rebase rather than merge where history is linear). Hot conflict files:
+   `moe_cache.rs`, `decode/prefill/run.rs`, `decode/build.rs`,
+   `server/engine_worker.rs` — resolve against upstream's newer versions,
+   preserving both semantics (upstream TTFT/API work in `28f0712` and later
+   touches the same files; do not regress it).
+2. Gates before opening: `check.sh` green, workspace tests pass (3 known
+   pre-existing env failures documented), identical-text check for numeric
+   changes, XT-box bench numbers in the PR body (labelled 7900 XT, 20 GiB),
+   XTX reproduction via `--vram-cap-mib` where geometry matters (Wave 1+).
+3. Defaults audit at port time: features stay env-gated as today (swap yaml
+   enables); the three default-ON items (XT37 window C, XT42 fine gating,
+   XT53 drop guard) carry their measured justification in the PR text.
+4. After merge: pull upstream into the fork branch within one session, re-run
+   the levels `ten` profile, record deltas in the todo digest; delete the PR
+   branch. Fork branch is rebased onto upstream **weekly** (or before each PR)
+   so the delta never again reaches 90 commits of divergence.
+
+**Per-wave exit criteria:**
+- Wave 0: each PR merged or explicitly declined (declined → stays fork-only,
+  noted in its XT entry; no re-rolls without maintainer signal).
+- Wave 1: XT geometry reproducible on XTX via PR-0 flag (spill set + slot count
+  match XT box registration within jitter); if PR-8 is declined as out of scope
+  for the 24 GiB focus, Waves 2's pool-dependent items are re-scoped to
+  "generic wins only" (ring-keep/scratch-pool need the cache from PR-9 — if
+  PR-9 lands without PR-8, they can still proceed against upstream's own
+  spill/budgeting behaviour).
+- Wave 2: each item merged with its bench evidence; XT31/XT28/XT52-B code stays
+  fork-only permanently (parked/rejected — never PR'd).
+- Wave 3: docs PR merged last, numbers re-verified at the then-current tip.
+
+**Risks & mitigations:**
+- *Divergence growth*: upstream syncs land daily; mitigate by landing PR-0 +
+  Wave 0 immediately and keeping the weekly rebase cadence above.
+- *Maintainer bandwidth / sync-style preference*: small PRs, sync-style commit
+  subjects, one theme per PR; if queueing hurts, offer squashed single commits
+  per PR (maintainer's existing sync format does this natively).
+- *XTX-side unknowns*: defaults tuned on 20 GiB (pool target 900 MiB, spill
+  choices) may be wrong-sized at 24 GiB — PR descriptions state XT measurements
+  and let the flag (`--vram-cap-mib`) carry the reproduction; maintainer's XTX
+  numbers supersede ours where they differ.
+- *Rejection handling*: any declined theme stays on the fork branch with its
+  XT entry marked fork-only; the fork remains buildable from upstream tip +
+  that delta (worst case = today's situation, no loss).
+
+**Fork-only forever** (not in any wave): `7900xt_todo.md`, probe scripts,
+`*.bak-*`, XT28 arena code, XT31 preload code, XT52 route-B drain code,
+benchmark result archives beyond per-PR baseline tables.
