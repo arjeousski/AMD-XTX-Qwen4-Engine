@@ -480,6 +480,8 @@ impl<'g> Decoder<'g> {
             ph_tier: Vec::new(),
             ph_ensure: Vec::new(),
             ph_run: Vec::new(),
+            trace: Default::default(),
+            pf_sel: None,
         };
         {
             // greedy parameters for the drafts (llama.cpp drafts with the top-1 candidate)
