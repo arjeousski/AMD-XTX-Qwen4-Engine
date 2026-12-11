@@ -4,7 +4,8 @@
 > [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine) — an
 > inference engine for Qwen4-35B-A3B on the RX 7900 XTX (24 GB) — to get it working on the
 > **Radeon RX 7900 XT (20 GiB)**: dynamic MoE VRAM budgeting, a GPU expert cache for the spilled
-> layers, shared KV/MoE pools and ring-ahead prefill streaming. The adaptations and their measured
+> layers, shared KV/MoE pools, ring-ahead prefill streaming, a scratch-pool slot extension and
+> prefill ring-keep. The adaptations and their measured
 > numbers are in the section below; everything after it is the upstream engine's documentation as
 > it stands (its hardware notes describe the XTX build).
 
@@ -16,13 +17,15 @@ What was added, at a glance:
 
 - **Dynamic MoE VRAM budgeting** — fits the weights to a 20 GiB card by spilling the sparsest MoE layers (`[15, 19, 20, 24]`) to host memory.
 - **GPU expert cache for the spilled layers** (aged LFU) plus a shared KV/MoE slot pool with a 64K hot KV ring, keeping long contexts fast.
+- **Scratch-pool slot extension** (`MOE_SCRATCH_POOL=1`) — during decode the expert pool extends over two windows of the idle prefill scratch and the deep-KV slot planes move to the scratch tail, so the pool keeps its full slot count (~672) in both shallow and deep modes instead of shrinking with context depth.
+- **Prefill ring-keep** (`MOE_RING_KEEP=1`, on top of the scratch pool) — prefill's ring copies land directly in decode slot layout and the last two spilled layers (20/24) stay resident as cache slots after prefill: measured misses −48 % on a 79K-token deep run (322→167) and −11–28 % on mixed-topic payloads, with identical output text.
 - **Ring-ahead prefill streaming** — overlaps host-to-device weight DMA with compute during prefill.
 - **Host PLE prefetch** and an opt-in chunked WMMA GDN path.
 - **Hybrid n-gram model layout** — the served UD-IQ4_XS file carries its 11.5 GB per-layer token-embedding (PLE) table in BF16 instead of IQ4_NL; the tensor census accepts both stock and hybrid layouts, so this branch loads a file stock builds refuse.
 
 Technical detail — the file-level changes, the VRAM/host layout diagram and the 65536-context KV-format comparison — lives in **[7900xt.md](7900xt.md)**.
 
-Speed with a full context at the serving config (`--ctx 262144 --kv q8 --spec 2 --mmproj`, plus llama-swap's env `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1` — a bare start silently runs 1024-token chunks and is ~3.2× slower at depth; `bench/workloads/long128k.txt` and `long250k.txt`, 512 generated tokens (short: 200), `top_p=0.95, top_k=20, seed=1, cache_prompt=false`, `temp=1.0` (short: 0.6); measured at merged tip `246de67` (upstream `f3db0ee`) on 2026-12-10 with `bench/bench_7900xt.py` — results in `bench/results/7900xt-246de67-*`):
+Speed with a full context at the serving config (`--ctx 262144 --kv q8 --spec 2 --mmproj`, plus llama-swap's env `PF_MAX_TOK=2048 PF_F16=1 PF_ATTN_WMMA=1 MOE_SCRATCH_POOL=1 MOE_RING_KEEP=1 PARK_BUDGET_GIB=10` — a bare start silently runs 1024-token chunks and is ~3.2× slower at depth; `bench/workloads/long128k.txt` and `long250k.txt`, 512 generated tokens (short: 200), `top_p=0.95, top_k=20, seed=1, cache_prompt=false`, `temp=1.0` (short: 0.6); measured at merged tip `246de67` (upstream `f3db0ee`) on 2026-12-10 with `bench/bench_7900xt.py` — results in `bench/results/7900xt-246de67-*`; these predate the scratch-pool/ring-keep serving defaults, whose current-config behaviour is recorded in `7900xt_todo.md`):
 
 | Workload | Server context | MoeCache | Prefill | Decode | Time to first token |
 | --- | --- | --- | --- | --- | --- |
