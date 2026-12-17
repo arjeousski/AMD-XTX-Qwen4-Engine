@@ -584,7 +584,15 @@ fn attn_xp_same_bits() {
                     let mut rec = g.record(false).unwrap();
                     rec.fill(&ar.buffer, sel - base, sel_words * 4, 0xFFFF_FFFF);
                     rec.barrier();
-                    ak.record_topk(&mut rec, step, score, sel, sel + k as u64 * 4, STRIDE, cols);
+                    ak.record_topk(
+                        &mut rec,
+                        step,
+                        score,
+                        sel,
+                        sel + k as u64 * 4,
+                        STRIDE,
+                        cols,
+                    );
                     rec.barrier_host();
                     g.run(&rec.finish().unwrap()).unwrap();
                     read(sel, sel_words as usize)

@@ -53,6 +53,12 @@ fn main() {
     if let Some(d) = arg("--device") {
         gpu::select_device(&d);
     }
+    if let Some(cap) = arg("--vram-cap-mib") {
+        match cap.parse::<u64>() {
+            Ok(n) if n > 0 => gpu::set_vram_cap(n),
+            _ => die(format!("--vram-cap-mib {cap}: MiB of VRAM to simulate")),
+        }
+    }
     opt.host_expert_layers = parsed("--host-expert-layers", "0")
         .parse()
         .ok()
@@ -155,6 +161,13 @@ fn main() {
             .filter(|g| (1..=1024).contains(g))
             .unwrap_or_else(|| die("--park-budget: GiB, 1 to 1024".into()))
             << 30;
+    }
+    if let Some(n) = arg("--park-ckpt-keep") {
+        opt.park_ckpt_keep = n
+            .parse()
+            .ok()
+            .filter(|n| *n <= 64)
+            .unwrap_or_else(|| die("--park-ckpt-keep: a number from 0 to 64".into()));
     }
     let resident = engine::decode::resident_host_bytes(opt.ctx, opt.hot, opt.kv_q8, opt.seqs);
     opt.host_cache_budget = arg("--host-cache-budget")
@@ -318,6 +331,7 @@ fn main() {
         "prefill_expert_correction": std::env::var("PF_EXPERT_CORRECTION").as_deref().unwrap_or("both"),
         "park": opt.park,
         "park_budget_bytes": opt.park_budget,
+        "park_ckpt_keep": opt.park_ckpt_keep,
         "host_cache_budget_bytes": opt.host_cache_budget,
         "resident_host_kv_bytes": resident,
         "idle_unload_s": opt.idle.map(|d| d.as_secs()),

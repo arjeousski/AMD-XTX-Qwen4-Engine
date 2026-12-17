@@ -62,6 +62,10 @@ pub(super) struct Run<'w> {
     queue_s: f64,
     image: (usize, f64),
     tier0: engine::decode::trace::Acc,
+    /// XT39/XT30 diagnostics: moe-cache counters and DMA-ledger snapshot at job start.
+    mc_before: Option<engine::moe_cache::MoeCacheStats>,
+    dma0: [(u64, u64); 4],
+    dma_on: bool,
 }
 
 /// How [`Run::start`] went.
@@ -121,11 +125,13 @@ impl<'w> Run<'w> {
         // A cold request takes over the decoder. Older parked conversations
         // still own their host buffers and can be resumed by later requests.
         let (mut cold, mut cold_park) = (None, None);
-        let mut keep = (
-            spec::Config::CKPT_EVERY,
-            spec::Config::CKPT_GEN,
-            shop.opt.park,
-        );
+        // XT52 route A (`CKPT_EVERY` env): prompt-checkpoint interval override for
+        // serving (the main yaml sets 4096). The cold branch below zeroes the tuple.
+        let ckpt_every = std::env::var("CKPT_EVERY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(spec::Config::CKPT_EVERY);
+        let mut keep = (ckpt_every, spec::Config::CKPT_GEN, shop.opt.park);
         if !req.cache_prompt {
             let mut stats = Box::<spec::Stats>::default();
             if let Err(e) = shop
@@ -187,6 +193,13 @@ impl<'w> Run<'w> {
             queue_s,
             image: (encoded, image_s),
             tier0: shop.dec.tier_acc(),
+            mc_before: shop.dec.moe_cache_stats(),
+            dma0: if gpu::dma_enabled() {
+                gpu::dma_snapshot()
+            } else {
+                [(0, 0); 4]
+            },
+            dma_on: gpu::dma_enabled(),
         });
         match run.begin(shop, &inp.req.prompt, n, beside) {
             Ok(()) => Start::Run(run),
@@ -337,8 +350,9 @@ impl<'w> Run<'w> {
             std::mem::swap(&mut g.stats.cache_events, &mut cold.cache_events);
             g.stats.append_cache(&mut cold);
         }
+        let cm = shop.sess.cache_memory(dec);
         if let Some(f) = shop.round_log.as_mut() {
-            write_rounds(f, &req.prompt, self.seed, &g);
+            write_rounds(f, &req.prompt, self.seed, &g, Some(&cm));
         }
         let s = &mut g.stats;
         let session = SessionTimes {
@@ -353,7 +367,7 @@ impl<'w> Run<'w> {
             pre_join_s: s.pre_join_s,
             park_refused: s.park_refused,
             cache_events: std::mem::take(&mut s.cache_events),
-            cache_memory: Some(shop.sess.cache_memory(dec)),
+            cache_memory: Some(cm),
             evicted_n: s.evicted,
             thinned_n: s.thinned,
             // the counters are the sequence's: no difference across a switch or beside a second job
@@ -373,6 +387,88 @@ impl<'w> Run<'w> {
                 s.evicted,
                 s.thinned
             );
+        }
+        // XT80: shelf-growth trace for every cache event (park/evict/restore),
+        // with the accounted shelf totals — compare against rocm-smi GTT to spot
+        // unaccounted host growth.
+        if !session.cache_events.is_empty()
+            && let Some(cm) = session.cache_memory.as_ref()
+        {
+            eprintln!(
+                "engine: sessions: {} cache events, shelf {} B (parked planes {} B, spares {} B), peak {} B, total {} B",
+                session.cache_events.len(),
+                cm.parked_payload_bytes + cm.parked_token_bytes,
+                cm.parked_plane_bytes,
+                cm.buffers.spare_kv_bytes,
+                cm.buffers.peak_bytes,
+                cm.buffers.total_bytes,
+            );
+        }
+        // XT39/XT30 diagnostics (ported from this branch's pre-merge serve loop):
+        // per-request moe_cache delta + DMA ledger buckets.
+        if let (Some(b), Some(a)) = (self.mc_before, dec.moe_cache_stats()) {
+            let d = a.delta(&b);
+            let mut per_layer = String::new();
+            for il in 0..40 {
+                let tot = d.layer_hits[il] + d.layer_misses[il];
+                if tot > 0 {
+                    use std::fmt::Write;
+                    let _ = write!(
+                        per_layer,
+                        " L{}:{:.0}%({}/{})",
+                        il,
+                        100.0 * d.layer_hits[il] as f64 / tot as f64,
+                        d.layer_hits[il],
+                        tot
+                    );
+                }
+            }
+            let slot_tag = if let Some((cur, max, kv_shared, _)) = dec.moe_cache_info() {
+                format!(
+                    " | slots {}/{} ({})",
+                    cur,
+                    max,
+                    if kv_shared { "kv-shared" } else { "shallow" }
+                )
+            } else {
+                String::new()
+            };
+            let pack_tag = if d.packed_fills + d.packed_ring > 0 {
+                format!(" | packed_fills {} ring {}", d.packed_fills, d.packed_ring)
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "moe_cache: hits {} misses {} ({:.1}% hit) | dma {:.1} MiB in {:.2} ms ({} miss runs / {} calls) | lookup {:.2} ms{}{} |{}",
+                d.hits,
+                d.misses,
+                d.hit_rate() * 100.0,
+                d.dma_bytes as f64 / (1024.0 * 1024.0),
+                d.dma_s * 1000.0,
+                d.miss_runs,
+                d.ensure_calls,
+                d.lookup_s * 1000.0,
+                slot_tag,
+                pack_tag,
+                per_layer,
+            );
+        }
+        if self.dma_on {
+            let dma1 = gpu::dma_snapshot();
+            use std::fmt::Write;
+            let mut parts = String::new();
+            for (i, n) in ["kv", "prefill", "moe", "other"].iter().enumerate() {
+                let b = dma1[i].0.saturating_sub(self.dma0[i].0);
+                let c = dma1[i].1.saturating_sub(self.dma0[i].1);
+                let _ = write!(
+                    parts,
+                    " {} {:.1} MiB/{}",
+                    n,
+                    b as f64 / (1024.0 * 1024.0),
+                    c
+                );
+            }
+            eprintln!("dma ledger:{parts}");
         }
         let mut st = gen_stats(&g, req, shop.load_s, self.t_req, self.image, session);
         st.queue_s = self.queue_s;

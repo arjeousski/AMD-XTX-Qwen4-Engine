@@ -329,7 +329,12 @@ impl AttnKernels {
         let (ring, win, sliced) = (self.ring, self.score_win, self.topk_sliced);
         let mm = self.iq16.into_iter().chain(self.score_mm);
         let ring = ring.into_iter().flatten().flatten();
-        let one = [self.score, self.topk, self.topk_wide, self.combine];
+        let one = [
+            self.score,
+            self.topk,
+            self.topk_wide,
+            self.combine,
+        ];
         for k in ring
             .chain(self.prep)
             .chain(self.sparse)
@@ -383,9 +388,30 @@ impl XtxSparse {
 
 #[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
 fn eligible(name: &str) -> bool {
-    name.split_once(" (")
-        .map_or(name, |(model, _)| model)
-        .ends_with("RX 7900 XTX")
+    let n = name.split_once(" (").map_or(name, |(model, _)| model);
+    if n.ends_with("RX 7900 XTX") {
+        return true;
+    }
+    // XT experiment (default OFF): only the exact value "1" opts in. Fixed
+    // 2026-12-14: was var_os().is_some(), which engaged sparse on ANY value
+    // including "0" — the knob could not be turned off, only unset.
+    xt_opt_in(std::env::var("SPARSE_ALLOW_XT").ok().as_deref()) && n.ends_with("RX 7900 XT")
+}
+
+/// XT opt-in gate value check (pure for testability): only Some("1") enables.
+#[cfg(all(feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+fn xt_opt_in(var: Option<&str>) -> bool {
+    var == Some("1")
+}
+
+#[cfg(all(test, feature = "xtx-sparse", not(feature = "kernel-tuning")))]
+#[test]
+fn xt_opt_in_gate() {
+    assert!(xt_opt_in(Some("1")));
+    assert!(!xt_opt_in(Some("0")));
+    assert!(!xt_opt_in(Some("true")));
+    assert!(!xt_opt_in(Some("")));
+    assert!(!xt_opt_in(None));
 }
 
 #[cfg(all(test, feature = "xtx-sparse", not(feature = "kernel-tuning")))]

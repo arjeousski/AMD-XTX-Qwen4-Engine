@@ -49,6 +49,9 @@ fn cache_memory(m: engine::spec::CacheMemory) -> Value {
         "parked_token_bytes": m.parked_token_bytes,
         "shelf_bytes": m.parked_payload_bytes + m.parked_token_bytes,
         "reclaimed_bytes": b.reclaimed_bytes, "refusals": b.refusals,
+        "page_hits": b.page_hits, "page_copies": b.page_copies, "page_skips": b.page_skips,
+        "page_branch_skips": b.page_branch_skips,
+        "page_shared_traversals": b.page_shared_traversals,
     })
 }
 

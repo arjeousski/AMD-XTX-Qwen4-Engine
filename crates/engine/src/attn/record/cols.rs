@@ -162,7 +162,15 @@ impl AttnKernels {
         }
         r.barrier();
         if let [q] = seqs {
-            self.record_topk_tier(r, q.step + STEP_POS, s.score, s.sel, s.nsel(), blocks, cols);
+            self.record_topk_tier(
+                r,
+                q.step + STEP_POS,
+                s.score,
+                s.sel,
+                s.nsel(),
+                blocks,
+                cols,
+            );
         } else {
             // the sliced top-k has a barrier of its own: one sequence after the other
             for (i, q) in seqs.iter().enumerate() {

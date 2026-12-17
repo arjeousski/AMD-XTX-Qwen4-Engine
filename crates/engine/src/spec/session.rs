@@ -37,6 +37,8 @@ pub struct Session {
     pub(super) np: usize,
     pub(super) shelf: Vec<Shelved>,
     pub(super) budget: Option<u64>,
+    /// XT81: checkpoints retained per parked entry (`None` = [`CKPT_SLOTS`]).
+    pub(super) ckpt_keep: Option<usize>,
     pub(super) clock: u64,
     pub(super) marks: Marks,
     /// Incoming request metadata is independent of the seat chosen during routing.
@@ -128,6 +130,19 @@ fn allow_host_refusal<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// XT85 (`MOE_PARK_VICTIM_RETRY=1`): on a host-cache refusal of the live sequence's
+/// park, free cold shelf data (thin checkpoints first, then evict whole entries) so
+/// the current session takes precedence. Default off: refusals behave exactly as before.
+fn victim_retry_on() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        matches!(
+            std::env::var("MOE_PARK_VICTIM_RETRY").as_deref(),
+            Ok("1") | Ok("true") | Ok("on")
+        )
+    })
+}
+
 impl Session {
     /// Where the system part of the next prompt ends: `marks` = the positions of its message starts
     /// that can be such a point, ascending — the server passes the prompt's second `<|im_start|>`
@@ -217,6 +232,15 @@ impl Session {
         resume_at: Option<usize>,
     ) -> Result<ParkOutcome> {
         let fed = self.fed as u32;
+        // XT82 copy-fallback: a second handed park would evict the shelved handed
+        // entry (victims' one-handed rule); copy the newcomer instead so both
+        // long sessions survive. The returning sequence (`keep`) is exempt: its
+        // blocks are the donor either way. Cleared on every exit below.
+        let other_handed = self
+            .shelf
+            .iter()
+            .any(|s| s.p.handed() && Some(s.used) != keep);
+        dec.force_copy_park = dec.parks_handed(fed) && other_handed;
         let mut attempt = ParkAttempt {
             tokens: self.fed,
             handed: dec.parks_handed(fed),
@@ -225,6 +249,7 @@ impl Session {
             ..Default::default()
         };
         if limit == 0 || self.fed < SWAP_MIN {
+            dec.force_copy_park = false;
             let reason = if limit == 0 { "disabled" } else { "too_short" };
             return Ok(attempt.record(st, ParkOutcome::Skipped, reason));
         }
@@ -236,22 +261,86 @@ impl Session {
         if let Some(r) = resume_at {
             keep_live.push(r as u32);
         }
-        let plan = match self.plan_park(dec, limit, keep, stays, &keep_live, &mut attempt) {
+        let mut plan = match self.plan_park(dec, limit, keep, stays, &keep_live, &mut attempt) {
             Ok(p) => p,
-            Err(reason) => return Ok(attempt.record(st, ParkOutcome::Refused, reason)),
+            Err(reason) => {
+                dec.force_copy_park = false;
+                return Ok(attempt.record(st, ParkOutcome::Refused, reason));
+            }
         };
-        // A returning sequence or an eviction can donate its host planes. The
-        // decoder takes them only once its own new payload has been copied.
-        let donor = self.shelf.iter_mut().enumerate().find(|(i, s)| {
-            s.p.holds_host() && ((!stays && Some(s.used) == keep) || plan.gone.contains(i))
-        });
-        let returning = donor.as_ref().is_some_and(|(_, s)| Some(s.used) == keep);
-        let donor = donor.map(|(_, s)| &mut s.p);
         let refusals = dec.cache_refusals();
-        let result = dec.park_with(fed, donor, returning, |dec| {
+        let mut result = dec.park_with(fed, &self.seq[..fed as usize], |dec| {
             take_checkpoint(dec, st, self.fed, mtp_tok, plan.replace)
         });
-        let Some(mut p) = allow_host_refusal(result)? else {
+        dec.force_copy_park = false;
+        // XT85-R2: the refusal's own need/free is the true per-allocation shortfall;
+        // attempt.requested_bytes is the plan's aggregate logical charge (shelf.rs adds
+        // every checkpoint slot beside the payload), inflated against what the host cap
+        // actually rejected.
+        let refusal_short = match &result {
+            Err(gpu::Error::OutOfBudget {
+                heap: gpu::Heap::Host,
+                need,
+                free,
+            }) => Some(need.saturating_sub(*free)),
+            _ => None,
+        };
+        let mut p_opt = allow_host_refusal(result)?;
+        // XT85: the live sequence always takes precedence. On a host-cache refusal,
+        // free cold shelf data (thin checkpoints first, then evict whole entries,
+        // oldest first) and retry once. Victim removals make the original plan's
+        // indices stale, so recompute it before the retry; if the re-plan fails or
+        // the retry is still refused, the outcome is exactly the old refusal.
+        if p_opt.is_none() && victim_retry_on() && dec.cache_refusals() > refusals {
+            let mut short =
+                refusal_short.unwrap_or_else(|| dec.host_shortfall(attempt.requested_bytes));
+            // XT85-#2b: the first refusal only prices cache_room's payload `need`;
+            // completing the park also allocates the end-checkpoint slot (a separate
+            // cap check — skipped only when #4's checkpoint_at(fed) hit applies). Reserve
+            // it so the retry frees enough to finish the park, not just clear cache_room.
+            if short > 0 && dec.checkpoint_at(fed) != Some(fed) {
+                short += dec.checkpoint_bytes();
+            }
+            if short > 0 && self.free_victims(dec, st, short, keep) >= short {
+                // XT85-R1: re-establish XT82's one-handed rule against the post-victim
+                // shelf. The first attempt cleared force_copy_park; without this a
+                // copy-downgraded sequence could hand-park on retry, and victims() with
+                // handed=true would then evict every remaining shelved handed entry —
+                // or fail the re-plan after free_victims already destroyed cold data.
+                let other_handed = self
+                    .shelf
+                    .iter()
+                    .any(|s| s.p.handed() && Some(s.used) != keep);
+                dec.force_copy_park = dec.parks_handed(fed) && other_handed;
+                match self.plan_park(dec, limit, keep, stays, &keep_live, &mut attempt) {
+                    Ok(plan2) => {
+                        plan = plan2;
+                        // XT85-#4 (closes R5): attempt 1's end checkpoint survives
+                        // park_with's error path and the retry is synchronous — no steps
+                        // in between — so a slot already sitting exactly at `fed` is
+                        // byte-identical: skip the ~63 MiB D2H re-copy and the st.ckpts
+                        // double-count. If attempt 1 refused inside the checkpoint itself,
+                        // no slot exists and the take runs as before.
+                        result = dec.park_with(fed, &self.seq[..fed as usize], |dec| {
+                            if dec.checkpoint_at(fed) != Some(fed) {
+                                take_checkpoint(dec, st, self.fed, mtp_tok, plan.replace)?;
+                            }
+                            Ok(())
+                        });
+                        dec.force_copy_park = false;
+                        // XT85-R4 (accepted, watch logs): a non-Host error here
+                        // propagates as a fatal Err — gate-off never takes this path.
+                        p_opt = allow_host_refusal(result)?;
+                    }
+                    Err(_) => {
+                        // Re-plan failed after freeing: the outcome is exactly the old
+                        // refusal, but honour the clear-on-every-exit invariant.
+                        dec.force_copy_park = false;
+                    }
+                }
+            }
+        }
+        let Some(mut p) = p_opt else {
             let reason = if dec.cache_refusals() > refusals {
                 "host_cache_budget"
             } else {

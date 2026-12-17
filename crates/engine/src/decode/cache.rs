@@ -28,6 +28,13 @@ pub struct HostCacheMemory {
     pub reclaimed_bytes: u64,
     /// Checkpoint or parking allocations declined by the optional cap.
     pub refusals: u64,
+    /// Page-store counters (XT82 Phase 4): verified dedup hits, pages copied
+    /// at park, resident-prefix skips and shared traversals at restore.
+    pub page_hits: u64,
+    pub page_copies: u64,
+    pub page_skips: u64,
+    pub page_branch_skips: u64,
+    pub page_shared_traversals: u64,
 }
 
 impl HostCacheMemory {
@@ -66,7 +73,7 @@ impl Decoder<'_> {
         if let Some(free) = budget
             && free < self.host_cache.total_bytes
         {
-            let packed = self.packed_bytes();
+            let packed = self.page_free_bytes();
             if free < self.host_cache.total_bytes - packed {
                 return Err(gpu::Error::OutOfBudget {
                     heap: Heap::Host,
@@ -74,7 +81,7 @@ impl Decoder<'_> {
                     free,
                 });
             }
-            self.release_packed();
+            self.reclaim_pages(u64::MAX);
             self.host_cache.reclaimed_bytes += packed;
         }
         self.host_cache.budget_bytes = budget;
@@ -83,7 +90,12 @@ impl Decoder<'_> {
 
     pub fn host_cache_memory(&self) -> HostCacheMemory {
         HostCacheMemory {
-            spare_kv_bytes: self.host_spare_bytes() + self.packed_bytes(),
+            spare_kv_bytes: self.host_spare_bytes() + self.page_free_bytes(),
+            page_hits: self.page_stats.hits,
+            page_copies: self.page_stats.copies,
+            page_skips: self.page_stats.skips,
+            page_branch_skips: self.page_stats.branch_skips,
+            page_shared_traversals: self.page_stats.shared_traversals,
             active_checkpoint_bytes: self.slots.iter().map(|s| s.buf.size).sum::<u64>()
                 + self.other_checkpoint_bytes(),
             free_checkpoint_bytes: self.slot_free.iter().map(|b| b.size).sum(),
@@ -95,16 +107,14 @@ impl Decoder<'_> {
         self.host_cache.refusals
     }
 
-    fn packed_bytes(&self) -> u64 {
-        self.packed_spare.iter().map(|b| b.size).sum()
+    /// XT85: bytes a `need`-byte allocation would still be short of the host cap
+    /// after `cache_room`'s unused-buffer reclaim (0 = fits).
+    pub(crate) fn host_shortfall(&self, need: u64) -> u64 {
+        need.saturating_sub(self.host_cache.available())
     }
 
-    pub(super) fn release_packed(&mut self) {
-        self.packed_prefix = 0;
-        for b in std::mem::take(&mut self.packed_spare) {
-            self.free_cache(b);
-        }
-    }
+    // Page-store allocation/reuse/reclaim lives in `ckpt/pages.rs`
+    // (`page_free_bytes`, `reclaim_pages`); the cap checks here are unchanged.
 
     /// Check actual headroom and the independent cache cap. Discard only unused
     /// buffers and only when doing so can make this allocation fit.
@@ -120,10 +130,12 @@ impl Decoder<'_> {
             } else {
                 self.host_spare_bytes()
             };
-            let packed = self.packed_bytes();
+            let packed = self.page_free_bytes();
             if short <= slots + spare + packed {
                 let before = self.host_cache.total_bytes;
-                self.release_packed();
+                // Partial store reclaim: free only enough free entries to
+                // cover the shortfall (the rest stay for the next park).
+                self.reclaim_pages(short);
                 if short > slots + packed {
                     self.host_spare_drop();
                 }

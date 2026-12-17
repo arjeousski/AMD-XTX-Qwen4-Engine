@@ -1,6 +1,32 @@
 //! Heaps as buffers and bump arenas.
 
 use super::*;
+use std::sync::OnceLock;
+
+/// XT55 cap arithmetic: shrink `(size, budget)` to a simulated card of `cap`
+/// bytes; a cap at/above the card (or none) is a no-op, and the budget floors at 0.
+fn capped(size: u64, budget: u64, cap: Option<u64>) -> (u64, u64) {
+    match cap {
+        Some(cap) if cap < size => (cap, budget.saturating_sub(size - cap)),
+        _ => (size, budget),
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    #[test]
+    fn cap_arithmetic() {
+        // no cap / cap above the card: identity
+        assert_eq!(super::capped(1000, 900, None), (1000, 900));
+        assert_eq!(super::capped(1000, 900, Some(2000)), (1000, 900));
+        assert_eq!(super::capped(1000, 900, Some(1000)), (1000, 900));
+        // cap below the card: phantom bytes leave the budget
+        assert_eq!(super::capped(1000, 900, Some(600)), (600, 500));
+        // others' usage beyond the cap: budget floors at 0, never wraps
+        assert_eq!(super::capped(1000, 100, Some(600)), (600, 0));
+    }
+}
+
 mod limits;
 pub use limits::available_ram;
 
@@ -55,6 +81,14 @@ impl Gpu {
         {
             budget = budget.min(b.heap_usage[hi].saturating_add(free));
         }
+        // XT55: a --vram-cap-mib cap makes the device heaps look smaller than the
+        // card is (phantom bytes above the cap subtract from the budget), so every
+        // sizing consumer downstream reproduces the capped card's geometry.
+        let (size, budget) = if matches!(heap, Heap::Device | Heap::Bar) {
+            capped(size, budget, crate::vram_cap())
+        } else {
+            (size, budget)
+        };
         Ok(HeapBudget {
             size,
             budget,
@@ -63,7 +97,8 @@ impl Gpu {
     }
 
     /// Unused VRAM outside the host-visible window, from the kernel's counters (`mem_info_vram_*`
-    /// in sysfs); `None` if they cannot be read.
+    /// in sysfs); `None` if they cannot be read. On a full-aperture machine (visible == total,
+    /// as on the engine box since before 2026-12-11) this is ~0 and the caller branch inert.
     pub fn vram_invisible_free(&self) -> Option<u64> {
         self.kernel_free(false)
     }
@@ -137,7 +172,7 @@ impl Gpu {
         if heap == Heap::Device
             || (heap == Heap::Bar && self.heap_index(heap)? == self.heap_index(Heap::Device)?)
         {
-            self.check_budget(heap, size, DEVICE_KEEP)?;
+            self.check_budget(heap, size, device_keep())?;
         }
         unsafe {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER
@@ -197,6 +232,14 @@ impl Gpu {
                 .device
                 .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
             self.tally(heap, size, true);
+            if std::env::var("MOE_UNIFY_ARENA").is_ok_and(|v| v == "1") {
+                eprintln!(
+                    "GPUALLOC {:?} {:.2} MiB @ 0x{:x}",
+                    heap,
+                    size as f64 / (1024.0 * 1024.0),
+                    addr
+                );
+            }
             Ok(Buffer {
                 buf,
                 mem,
@@ -236,8 +279,31 @@ pub struct Held {
 
 /// Largest single allocation we make (the device limit is 0xfffffffc).
 pub const ARENA_MAX: u64 = 2 << 30;
-/// Device-heap budget that [`Gpu::buffer`] leaves free: room for the desktop to grow while we run.
-pub const DEVICE_KEEP: u64 = 256 << 20;
+/// Device-heap budget that [`Gpu::buffer`] leaves free by default: room for the desktop to
+/// grow while we run. See [`device_keep`] for the resolved setting.
+pub const DEVICE_KEEP: u64 = 64 << 20;
+
+static DEVICE_KEEP_SETTING: OnceLock<u64> = OnceLock::new();
+
+/// Names the device keep every later [`device_keep`] of this process returns, in MiB.
+/// following the VRAM cap in `pick`: the first call wins.
+pub fn set_device_keep(mib: u64) {
+    let _ = DEVICE_KEEP_SETTING.set(mib << 20);
+}
+
+/// The device-heap budget [`Gpu::buffer`] leaves free: the value set by
+/// [`set_device_keep`], else `AMD_ENGINE_DEVICE_KEEP_MIB` (MiB; invalid values are
+/// ignored), else [`DEVICE_KEEP`]. Resolved once per process, like the VRAM cap:
+/// smaller cards can run a smaller keep without a recompile.
+pub fn device_keep() -> u64 {
+    *DEVICE_KEEP_SETTING.get_or_init(|| {
+        std::env::var("AMD_ENGINE_DEVICE_KEEP_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|mib| mib << 20)
+            .unwrap_or(DEVICE_KEEP)
+    })
+}
 /// Alignment of every sub-allocation.
 pub const ALIGN: u64 = 256;
 
@@ -251,6 +317,25 @@ pub struct Buffer {
     pub addr: u64,
     pub(crate) ptr: *mut u8,
     pub heap: Heap,
+}
+
+impl Buffer {
+    /// XT28 experiment (`MOE_UNIFY_ARENA=1`): a view of this buffer's memory at `off`..`off+size`.
+    /// Aliases `self`'s allocation - the caller must never free the result.
+    pub fn alias(&self, off: u64, size: u64) -> Buffer {
+        Buffer {
+            buf: self.buf,
+            mem: self.mem,
+            size,
+            addr: self.addr + off,
+            ptr: if self.ptr.is_null() {
+                std::ptr::null_mut()
+            } else {
+                unsafe { self.ptr.add(off as usize) }
+            },
+            heap: self.heap,
+        }
+    }
 }
 
 impl Buffer {

@@ -33,6 +33,8 @@ pub struct Options {
     /// Number of parked conversations and their shared byte budget.
     pub park: usize,
     pub park_budget: u64,
+    /// XT81: checkpoints retained per parked conversation (newest first).
+    pub park_ckpt_keep: usize,
     /// All host KV and checkpoint buffers, including spares and temporary overlap.
     pub host_cache_budget: Option<u64>,
     /// Number of trunk blocks with routed experts in host memory.
@@ -65,6 +67,7 @@ impl Options {
             reserve: 1 << 30,
             park: spec::Config::PARK,
             park_budget: spec::Config::PARK_BUDGET,
+            park_ckpt_keep: engine::decode::CKPT_SLOTS,
             host_cache_budget: None,
             host_expert_layers: 0,
             round_log: None,

@@ -42,6 +42,31 @@ fn custom_limits() {
     assert_eq!(victims(&shelf, 0, B, 1, None, false, false), None);
 }
 
+#[test]
+fn retained_checkpoints_keeps_newest_n() {
+    let live = [100, 200, 300, 400, 500];
+    let (retained, drop) = retained_checkpoints(&live, &[], 2);
+    assert_eq!(retained, [400, 500]);
+    assert_eq!(drop, [100, 200, 300]);
+    // cap at/above the count: no-op
+    let (retained, drop) = retained_checkpoints(&live, &[], 48);
+    assert_eq!(retained, live);
+    assert!(drop.is_empty());
+}
+
+#[test]
+fn retained_checkpoints_protected_always_kept() {
+    // Protected checkpoints survive even above the cap; oldest unprotected go first.
+    let live = [100, 200, 300, 400, 500];
+    let (retained, drop) = retained_checkpoints(&live, &[100, 500], 2);
+    assert_eq!(retained, [100, 400, 500]);
+    assert_eq!(drop, [200, 300]);
+    // cap 0: only protected remain
+    let (retained, drop) = retained_checkpoints(&live, &[500], 0);
+    assert_eq!(retained, [500]);
+    assert_eq!(drop, [100, 200, 300, 400]);
+}
+
 fn e(gib: u64, used: u64, handed: bool) -> Entry {
     Entry {
         bytes: gib << 30,

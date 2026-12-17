@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// Push constants of `pf_attn_q8.comp`: `SparseArgs` plus the DC3 stage map/planes/slots (XT76).
+/// Separate from `SparseArgs` so the decode `attn_sparse` layout is untouched.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PfQ8Args {
+    step: u64,
+    sel: u64,
+    nsel: u64,
+    q: u64,
+    kc: u64,
+    vc: u64,
+    part: u64,
+    scale: f32,
+    chunk: u32,
+    sel_stride: u32,
+    ring_end: u32,
+    kh: u64,
+    vh: u64,
+    smap: u64,
+    sk: u64,
+    sv: u64,
+    slots: u32,
+}
+unsafe impl Args for PfQ8Args {}
+
 impl<'g> Decoder<'g> {
     /// Attention layer of a chunk: `mixed` → `out`; K/V cells, raw keys and pooled keys of the chunk's
     /// positions are appended first, then every token attends up to its own position. `ia` = the
@@ -120,8 +145,7 @@ impl<'g> Decoder<'g> {
         // TODO DC3: on a tiered cache `sel` has every column's selection; a deep chunk scores and selects
         // all rounds first, stages the layer's cold blocks once, then attends round by round
         let all = staged(self.ctx);
-        let stage =
-            (pf.a.stage.as_ref()).filter(|_| pf.stage_on && deep && cache.q8 && pf.pair.is_some());
+        let stage = (pf.a.stage.as_ref()).filter(|_| pf.stage_on && deep && cache.q8);
         let sel_of = |b: u32| {
             s.sel
                 + if all {
@@ -161,8 +185,13 @@ impl<'g> Decoder<'g> {
             r.fill(pb, st.map - pb.addr, st.map_bytes, u32::MAX);
             r.fill(pb, st.count - pb.addr, 16, 0);
             r.barrier();
-            let pair = pf.pair.as_ref().unwrap();
-            pair.record_stage(r, cache, ring_end, s.sel, nr, st);
+            let stage_k = pf
+                .pair
+                .as_ref()
+                .and_then(|p| p.stage_kernel())
+                .or(pf.stage_k.as_ref())
+                .expect("a tiered cache");
+            pair::record_stage_k(r, stage_k, cache, ring_end, s.sel, nr, st);
             r.barrier();
             for b in 0..rounds {
                 attend(r, b, Some(st));
@@ -266,15 +295,39 @@ impl<'g> Decoder<'g> {
             pair.record(
                 r, cache, deep, rstep, end, ring_end, sel, q, s.uni, s.part, cols, stage,
             );
-        } else {
-            let sparse = if cache.q8 && !pf.attn_f32 {
-                match &pf.attn_q8_ring {
-                    Some(ring) if !self.k.attn.shallow() => ring,
-                    _ => &pf.attn_q8,
-                }
-            } else {
-                self.k.attn.sparse_k(cache.q8)
+        } else if cache.q8 && !pf.attn_f32 {
+            // WMMA prefill (`pf_attn_q8`): staged cold blocks read from the stage planes (XT76).
+            let sparse = match &pf.attn_q8_ring {
+                Some(ring) if !self.k.attn.shallow() => ring,
+                _ => &pf.attn_q8,
             };
+            let (smap, sk, sv, slots) =
+                stage.map_or((0, 0, 0, 0), |st| (st.map, st.sk, st.sv, st.slots));
+            r.dispatch(
+                sparse,
+                [N_CHUNKS, 2 * cols, 1],
+                &PfQ8Args {
+                    step: rstep,
+                    sel,
+                    nsel: sel + TOP_BLOCKS as u64 * 4,
+                    q: s.q + c0 * 4096 * 4,
+                    kc: cache.k(),
+                    vc: cache.v(),
+                    part: s.part,
+                    scale: 1.0 / 16.0,
+                    chunk: CHUNK,
+                    sel_stride: TOP_BLOCKS + 4,
+                    ring_end,
+                    kh: cache.hk(),
+                    vh: cache.hv(),
+                    smap,
+                    sk,
+                    sv,
+                    slots,
+                },
+            );
+        } else {
+            let sparse = self.k.attn.sparse_k(cache.q8);
             let slot = if cache.slots != 0 && !self.k.attn.shallow() {
                 cache.slot_args()
             } else {

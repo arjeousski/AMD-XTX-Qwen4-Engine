@@ -80,20 +80,47 @@ pub fn load_experts(
     layers: usize,
 ) -> Result<(DeviceWeights, LoadReport)> {
     let mut p = plan_experts(model, true, layers);
-    if gpu
+    let bar_ok = gpu
         .check_budget(Heap::Bar, p.bytes(Heap::Bar), BAR_KEEP)
-        .is_err()
-    {
+        .is_ok();
+    if !bar_ok {
         p = plan_experts(model, false, layers);
     }
-    // With full ReBAR the embedding and device weights can share a physical heap.
-    let mut need = p.bytes(Heap::Device);
-    let device = gpu.heap_index(Heap::Device)?;
-    if gpu.heap_index(Heap::Bar)? == device {
-        need += p.bytes(Heap::Bar);
+    // XT dynamic budgeting: with no explicit host layers, if the full device plan
+    // does not fit alongside the reserve, replan sparsest-first under the byte budget.
+    // Pre-merge semantics restored 2026-12-12 (decode regression): the gate and
+    // max_dev count Device arenas only — BAR placements are checked separately
+    // above (bar_ok) and the pool absorbs any slack at sizing time. Subtracting
+    // BAR bytes here (333 MiB on this box) tips one more layer to host vs the
+    // tuned serving geometry ({15,19,20,24} at hot 65536).
+    if layers == 0 {
+        let dev_free = gpu.budget(Heap::Device)?.free();
+        if p.bytes(Heap::Device) + reserve > dev_free {
+            let max_dev = crate::budget::weight_budget(gpu, reserve, 0)?;
+            p = plan_with_budget(model, bar_ok, Some(max_dev));
+            eprintln!(
+                "weights: VRAM budget {:.2} GiB (free {:.2} GiB - reserve {:.2} GiB): device {:.2} GiB, host {:.2} GiB ({} MoE tensors)",
+                gpu::gib(max_dev),
+                gpu::gib(dev_free),
+                gpu::gib(reserve),
+                gpu::gib(p.bytes(Heap::Device)),
+                gpu::gib(p.bytes(Heap::Host)),
+                p.placements
+                    .iter()
+                    .filter(|pl| pl.heap == Heap::Host)
+                    .count(),
+            );
+        }
     }
+    // Pre-merge semantics (see replan gate above): the device-weights check does
+    // not add BAR bytes — BAR placements were budget-checked separately at plan
+    // time (bar_ok), and on a merged heap the pool absorbs the slack when it
+    // sizes from live free bytes. Upstream's combined need check spills one
+    // extra layer on this card vs tuned serving geometry.
+    let need = p.bytes(Heap::Device);
+    let device = gpu.heap_index(Heap::Device)?;
     gpu.check_budget(Heap::Device, need, reserve)?;
-    if layers > 0 {
+    if p.bytes(Heap::Host) > 0 {
         let host = gpu.heap_index(Heap::Host)?;
         if host == device || host == gpu.heap_index(Heap::Bar)? {
             return Err(gpu::Error::Missing(

@@ -1,10 +1,11 @@
 //! Checkpoints of the sequence state and parking in host memory.
 
 use super::*;
+pub(crate) mod pages;
 mod park;
 
 /// Checkpoint slots per sequence ([`Decoder::checkpoint`]; 66 MB of host memory each).
-pub const CKPT_SLOTS: usize = 24;
+pub const CKPT_SLOTS: usize = 48;
 /// Host memory left free by checkpoints, parked sequences and the host blocks of a tiered cache.
 pub(super) const HOST_KEEP: u64 = 4 << 30;
 
@@ -14,21 +15,27 @@ pub(super) struct Slot {
     pub(super) h_src: HSrc,
     pub(super) mtp_pos: u32,
     pub(super) buf: Buffer,
+    /// XT52: timeline signal value of an in-flight staged drain into `buf` (0 = landed or sync).
+    drain_val: u64,
 }
 
 /// A sequence moved out of the decoder ([`Decoder::park`]). Give it back to [`Decoder::unpark`] or
 /// [`Decoder::unpark_drop`]: it owns host memory.
 pub struct Parked {
     len: u32,
-    /// Per cache: K cells, V cells and pooled keys — handed over: the pooled keys alone.
-    kv: Vec<Buffer>,
-    /// The sequence was longer than the ring of a tiered cache and took the decoder's host blocks
-    /// along instead of a copy of its cells (TODO T5).
+    /// The sequence was longer than the ring of a tiered cache at park time.
+    /// (Storage is paged either way — XT82 Step 2a collapsed the shelf to one
+    /// format; `handed` remains the shelf-exclusivity classification.)
     handed: bool,
-    /// Those host blocks, as [`Decoder`]'s `hosts`; empty when the decoder already runs on them
-    /// again ([`Decoder::park_for`]).
-    host: Vec<Buffer>,
     slots: Vec<Slot>,
+    /// The park's payload as page-store entry ids (one per 1024-cell page,
+    /// shared with other entries holding identical token ranges).
+    pub(crate) pages: Vec<usize>,
+    /// Logical payload bytes of this entry's pages (shared pages counted in
+    /// full here; the physical charge lives in the store's allocations).
+    pub(crate) page_bytes: u64,
+    /// Pages satisfied from the store without copying at park time.
+    pub(crate) shared_pages: u32,
 }
 
 impl Parked {
@@ -47,26 +54,17 @@ impl Parked {
     pub fn handed(&self) -> bool {
         self.handed
     }
-    /// Bytes of the host blocks a handed-over sequence holds (whole planes, whatever its length).
+    /// Bytes of the pages a handed-classified sequence holds (its full paged
+    /// payload; reported as parked-plane bytes, charged in [`Self::bytes`]).
     pub fn host_bytes(&self) -> u64 {
-        self.host.iter().map(|b| b.size).sum()
-    }
-    /// Whether the sequence still holds its host blocks (a handed-over one, outside the moment
-    /// in which the decoder took them for its return).
-    pub(crate) fn holds_host(&self) -> bool {
-        !self.host.is_empty()
+        if self.handed { self.page_bytes } else { 0 }
     }
     pub(crate) fn checkpoints(&self) -> Vec<u32> {
         self.slots.iter().map(|s| s.len).collect()
     }
-    /// Host bytes held, without the host blocks of a handed-over sequence
-    /// ([`Parked::host_bytes`]).
+    /// Host bytes held (logical paged payload + checkpoint slots).
     pub fn bytes(&self) -> u64 {
-        self.kv
-            .iter()
-            .chain(self.slots.iter().map(|s| &s.buf))
-            .map(|b| b.size)
-            .sum()
+        self.page_bytes + self.slots.iter().map(|s| s.buf.size).sum::<u64>()
     }
 }
 
@@ -178,22 +176,77 @@ impl<'g> Decoder<'g> {
             }
         };
         let parts = self.ckpt_parts();
-        let r = self.gpu.once(|r| {
-            let mut o = 0;
-            for (b, off, n) in &parts {
-                r.copy(b, *off, &buf, o, *n);
-                o += n;
+        // XT52 (`CKPT_ASYNC=1`): snapshot the parts into device staging (sync, ~0.2 ms), then drain
+        // staging -> host on the DMA queue without blocking the compute queue; `drain_val` fences the
+        // restores and any reuse of `buf`. Without staging: one sync D2H copy, as before.
+        let mut drain_val = 0;
+        if let (Some(stg), Some(sem)) = (self.ckpt_staging.as_ref(), self.ckpt_sem) {
+            // the previous drain must land before staging is overwritten; a wait on an already
+            // signaled timeline value returns at once, so this is free in steady state
+            if self.ckpt_drain_val > 0 {
+                // This wait proves the previous drain landed, so its command buffer may be
+                // released; the `ckpt_cmds` assignment below does that (freeing an in-flight cb
+                // is what corrupted execution and faulted the card in the first XT52 attempt).
+                self.gpu.wait_semaphore(sem, self.ckpt_drain_val)?;
             }
-        });
-        if let Err(e) = r {
-            self.slot_free.push(buf);
-            return Err(e);
+            let snap = self.gpu.once(|r| {
+                let mut o = 0;
+                for (b, off, n) in &parts {
+                    r.copy(b, *off, stg, o, *n);
+                    o += n;
+                }
+            });
+            if let Err(e) = snap {
+                self.slot_free.push(buf);
+                return Err(e);
+            }
+            let n: u64 = parts.iter().map(|p| p.2).sum();
+            let cmds = self.gpu.record(false).and_then(|mut dr| {
+                dr.copy(stg, 0, &buf, 0, n);
+                dr.finish()
+            });
+            match cmds {
+                Ok(cmds) => {
+                    self.ckpt_drain_val += 1;
+                    drain_val = self.ckpt_drain_val;
+                    if let Err(e) = self
+                        .gpu
+                        .submit_async(&cmds, true, None, Some((sem, drain_val)))
+                    {
+                        // Review F1: roll the counter back so the next checkpoint's fence does
+                        // not wait forever for a signal that was never submitted.
+                        self.ckpt_drain_val -= 1;
+                        self.slot_free.push(buf);
+                        return Err(e);
+                    }
+                    // hold the cb until the next fence proves this drain landed; the assignment
+                    // drops the previous (already-landed) one back to the pool safely
+                    self.ckpt_cmds = Some(cmds);
+                }
+                Err(e) => {
+                    self.slot_free.push(buf);
+                    return Err(e);
+                }
+            }
+        } else {
+            let r = self.gpu.once(|r| {
+                let mut o = 0;
+                for (b, off, n) in &parts {
+                    r.copy(b, *off, &buf, o, *n);
+                    o += n;
+                }
+            });
+            if let Err(e) = r {
+                self.slot_free.push(buf);
+                return Err(e);
+            }
         }
         let s = Slot {
             len,
             h_src: self.h_src,
             mtp_pos: self.mtp_pos,
             buf,
+            drain_val,
         };
         let at = self.slots.partition_point(|x| x.len < len);
         self.slots.insert(at, s);
@@ -239,6 +292,13 @@ impl<'g> Decoder<'g> {
             .iter()
             .find(|s| s.len == len)
             .expect("no checkpoint at this length");
+        // XT52: a staged drain may still be in flight into this slot; the timeline wait returns at
+        // once once it has landed.
+        if s.drain_val > 0
+            && let Some(sem) = self.ckpt_sem
+        {
+            self.gpu.wait_semaphore(sem, s.drain_val)?;
+        }
         Self::restore_slot(self.gpu, &self.ckpt_parts(), s)?;
         self.commit = 0;
         self.step_first = None;
@@ -258,22 +318,17 @@ impl<'g> Decoder<'g> {
             .iter()
             .find(|s| s.len == len)
             .expect("no checkpoint at this length");
+        // XT52: fence an in-flight staged drain into the parked slot before anything reads it.
+        if s.drain_val > 0
+            && let Some(sem) = self.ckpt_sem
+        {
+            self.gpu.wait_semaphore(sem, s.drain_val)?;
+        }
         if p.handed {
-            // the cells went with the parked sequence: the prefix that is kept is copied back
-            // (the ring holds the cells it held)
-            assert!(
-                !p.host.is_empty(),
-                "the decoder runs on this sequence's blocks"
-            );
-            let c = self.cache_layout();
-            let n = u64::from(len) * AttnCache::cell_bytes(self.kv_q8);
-            self.gpu.once(|r| {
-                for (src, dst) in p.host.iter().zip(&self.hosts) {
-                    r.copy(src, c.hk(), dst, c.hk(), n);
-                    r.copy(src, c.hv(), dst, c.hv(), n);
-                }
-            })?;
-            self.tier_prefix(len);
+            // The cells went with the parked sequence (into its pages): the
+            // kept prefix is materialized back (ring or host planes by length,
+            // with the matching tier bookkeeping in `restore_pages`).
+            self.restore_pages(p, len)?;
         }
         Self::restore_slot(self.gpu, &self.ckpt_parts(), s)?;
         self.commit = 0;

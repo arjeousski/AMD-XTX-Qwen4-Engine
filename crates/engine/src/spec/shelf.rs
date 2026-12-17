@@ -11,6 +11,16 @@ impl Session {
         self.budget = Some(bytes);
     }
 
+    /// XT81: cap the checkpoints retained per parked entry (newest kept, protected
+    /// ones always kept). Default [`CKPT_SLOTS`] = no cap beyond the slot limit.
+    pub fn set_park_ckpt_keep(&mut self, n: usize) {
+        self.ckpt_keep = Some(n);
+    }
+
+    fn ckpt_keep_cap(&self) -> usize {
+        self.ckpt_keep.unwrap_or(CKPT_SLOTS)
+    }
+
     /// Compute the entire plan, including the end checkpoint, without changing any sequence.
     pub(super) fn plan_park(
         &self,
@@ -24,7 +34,12 @@ impl Session {
         let len = self.fed as u32;
         let budget = attempt.budget_bytes;
         let slot = dec.checkpoint_bytes();
-        let base = dec.park_payload(len) + u64::from(len) * 4;
+        // Marginal charge: pages already in the store (token-hash hits) are
+        // not new physical bytes; existing entries keep their logical charge.
+        let base = dec
+            .park_payload(len)
+            .saturating_sub(dec.page_hit_bytes(len, &self.seq[..len as usize]))
+            + u64::from(len) * 4;
         let mut live = dec.checkpoints();
         let count = live.iter().filter(|&&l| l < len).count();
         attempt.requested_bytes = base + (count + 1).min(CKPT_SLOTS) as u64 * slot;
@@ -43,11 +58,15 @@ impl Session {
         } else {
             live.retain(|&l| l <= len);
         }
+        // XT81: cap retained checkpoints per parked entry (newest kept; protected
+        // ones always kept). The charge below uses the retained count, and the
+        // dropped oldest checkpoints ride `plan.thin` at commit time.
+        let (retained, cap_drop) = retained_checkpoints(&live, keep_live, self.ckpt_keep_cap());
         let incoming = Candidate::new(
-            base + live.len() as u64 * slot,
+            base + retained.len() as u64 * slot,
             self.clock + 1,
             dec.parks_handed(len),
-            live,
+            retained,
             keep_live,
         );
         let shelf: Vec<_> = self
@@ -70,6 +89,13 @@ impl Session {
                 "shelf_budget"
             },
         )?;
+        if !cap_drop.is_empty() {
+            let idx = self.shelf.len();
+            match plan.thin.iter_mut().find(|(i, _)| *i == idx) {
+                Some((_, drop)) => drop.extend(cap_drop),
+                None => plan.thin.push((idx, cap_drop)),
+            }
+        }
         plan.replace = replace;
         Ok(plan)
     }
@@ -86,6 +112,7 @@ impl Session {
         attempt.thinned = plan.thin.iter().map(|(_, drop)| drop.len()).sum();
         attempt.changed_existing =
             !plan.gone.is_empty() || plan.thin.iter().any(|(i, _)| *i < self.shelf.len());
+        let (att_tokens, att_thinned) = (attempt.tokens, attempt.thinned);
         attempt.record(
             st,
             ParkOutcome::Parked,
@@ -100,6 +127,7 @@ impl Session {
             };
             dec.park_thin(target, &drop);
         }
+        let gone_n = plan.gone.len();
         for i in plan.gone.into_iter().rev() {
             let reason = if p.handed() && self.shelf[i].p.handed() {
                 "handover"
@@ -110,6 +138,21 @@ impl Session {
             };
             self.evict(dec, st, i, reason);
         }
+        // XT80: shelf-growth trace (accounted bytes; compare against GTT usage to
+        // spot unaccounted growth). The incoming sequence joins the shelf next.
+        let shelf_bytes: u64 = self.shelf.iter().map(|s| s.bytes()).sum::<u64>() + p.bytes();
+        let shared_txt = format!(", shared_pages={}/{}", p.shared_pages, p.pages.len());
+        eprintln!(
+            "shelf: parked {} tok ({} B, handed={}), shelf {} seqs {} B, evicted {} thinned {}{}",
+            att_tokens,
+            p.bytes(),
+            p.handed(),
+            self.shelf.len() + 1,
+            shelf_bytes,
+            gone_n,
+            att_thinned,
+            shared_txt,
+        );
     }
 
     pub(super) fn evict(
@@ -119,6 +162,12 @@ impl Session {
         i: usize,
         reason: &'static str,
     ) {
+        let (tokens, bytes, handed) = (
+            self.shelf[i].seq.len(),
+            self.shelf[i].bytes(),
+            self.shelf[i].p.handed(),
+        );
+        eprintln!("shelf: evict {tokens} tok ({bytes} B, handed={handed}) reason={reason}"); // XT80
         let s = self.shelf.remove(i);
         st.evicted += 1;
         st.cache_events.push(CacheEvent::Evict {
@@ -128,6 +177,25 @@ impl Session {
         });
         dec.unpark_drop(s.p);
     }
+}
+
+/// XT81: the newest `cap` checkpoints retained per parked entry, plus the dropped
+/// oldest unprotected ones. Protected checkpoints (the `keep` set, which includes
+/// the newest/end one) are retained even above the cap.
+fn retained_checkpoints(live: &[u32], keep: &[u32], cap: usize) -> (Vec<u32>, Vec<u32>) {
+    // XT81: retain the newest `cap` checkpoints plus every protected one, even
+    // above the cap (card: protected checkpoints are always kept).
+    let window = live.len().saturating_sub(cap);
+    let mut retained = Vec::with_capacity(live.len());
+    let mut drop = Vec::new();
+    for (i, l) in live.iter().enumerate() {
+        if i >= window || keep.contains(l) {
+            retained.push(*l);
+        } else {
+            drop.push(*l);
+        }
+    }
+    (retained, drop)
 }
 
 /// A slot whose removal joins the two smallest gaps. Always keep the newest.

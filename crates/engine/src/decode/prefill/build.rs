@@ -118,7 +118,12 @@ impl Prefill {
     }
 
     /// `hot`: the ring of a tiered K/V cache ([`AttnCache::spec_hot`]), 0 otherwise.
-    pub(in crate::decode) fn new(gpu: &Gpu, ctx: u32, hot: u32) -> Result<Prefill> {
+    pub(in crate::decode) fn new(
+        gpu: &Gpu,
+        ctx: u32,
+        hot: u32,
+        arena: Option<&crate::moe_cache::MoeCache>,
+    ) -> Result<Prefill> {
         let (mut a, plan) = Self::plan(ctx, pf_max());
         let bytes = plan.bytes();
         let (t, split) = (pf_max() as u64, split());
@@ -126,7 +131,39 @@ impl Prefill {
         let use_prep = format::check_experiments(t, split, hot, a.fam_bytes)?;
         let pstep_bytes = PS_ROUND + 16 * u64::from(pf_max() / ATT_ROUND);
         let ple_bytes = t * 2048 * 4;
-        let buf = gpu.buffer(Heap::Device, bytes)?;
+        // XT28 experiment (`MOE_UNIFY_ARENA=1`): alias the scratch out of the MoeCache pool at a
+        // fixed offset past the single ring slot, so decode-time slots can span the whole pool.
+        let mut arena_alias = false;
+        let buf = match arena
+            .filter(|_| crate::moe_cache::unify_arena() && crate::moe_cache::unify_alias())
+        {
+            Some(mc) => {
+                let (layer_bytes, _) = mc.prefill_ring_info();
+                if mc.pool_size() >= layer_bytes + bytes {
+                    arena_alias = true;
+                    mc.pool_buf().alias(layer_bytes, bytes)
+                } else {
+                    eprintln!(
+                        "MOE_UNIFY_ARENA: pool too small for aliased scratch; falling back to a fresh buffer"
+                    );
+                    gpu.buffer(Heap::Device, bytes)?
+                }
+            }
+            None => gpu.buffer(Heap::Device, bytes)?,
+        };
+        if crate::moe_cache::unify_arena() {
+            eprintln!(
+                "MOE_UNIFY_ARENA: scratch {:.1} MiB @ 0x{:x} (aliased={})",
+                bytes as f64 / (1024.0 * 1024.0),
+                buf.addr,
+                arena_alias
+            );
+        }
+        // XT28 follow-up: the aliased scratch can sit on recycled VRAM, and a few sub-buffers are
+        // read before being fully written. Zero it once at creation (MOE_ZFILL=0 disables).
+        if arena_alias && std::env::var("MOE_ZFILL").ok().as_deref() != Some("0") {
+            gpu.once(|r| r.fill(&buf, 0, bytes, 0))?;
+        }
         let o = buf.addr;
         for x in &mut a.inj {
             *x += o;
@@ -236,6 +273,8 @@ impl Prefill {
             comb: k("pf_combine", kernels::PF_COMBINE)?,
             conv: k("pf_gdn_conv", kernels::PF_GDN_CONV)?,
             delta: grids::delta(gpu)?,
+            gdn_prep: k("pf_gdn_prep", kernels::PF_GDN_PREP)?,
+            gdn_scan: k("pf_gdn_scan", kernels::PF_GDN_SCAN)?,
             ple_mix: k("pf_ple_mix", kernels::PF_PLE_MIX)?,
             ple_conv: k("pf_ple_conv", kernels::PF_PLE_CONV)?,
             mtp_in_batch: mtp_batch()
@@ -248,6 +287,9 @@ impl Prefill {
                 .then(|| gpu.kernel("pf_attn_q8", kernels::PF_ATTN_Q8, 32, &[0, hot]))
                 .transpose()?,
             pair: pair::Pair::new(gpu, ctx, hot)?,
+            stage_k: (hot != 0)
+                .then(|| gpu.kernel("pf_stage", kernels::PF_STAGE, 32, &[hot]))
+                .transpose()?,
             attn_f32: !std::env::var("PF_ATTN_WMMA").is_ok_and(|v| v == "1")
                 || std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
             score_mm: match std::env::var("PF_ATTN_SCORE").as_deref() {
@@ -321,6 +363,7 @@ impl Prefill {
             moe_mv: std::env::var("PF_MOE_MV").is_ok_and(|v| v == "1")
                 || std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
             buf,
+            arena_alias,
             exp_split: split,
             exact: std::env::var("PF_EXACT").is_ok_and(|v| v == "1"),
             pstep: gpu.buffer(Heap::Bar, pstep_bytes)?,
@@ -345,6 +388,8 @@ impl Prefill {
             self.comb,
             self.conv,
             self.delta.0,
+            self.gdn_prep,
+            self.gdn_scan,
             self.ple_mix,
             self.ple_conv,
             self.sort,
@@ -353,6 +398,7 @@ impl Prefill {
         ]
         .into_iter()
         .chain(self.attn_q8_ring)
+        .chain(self.stage_k)
         .chain(self.pair.into_iter().flat_map(pair::Pair::kernels))
         {
             gpu.destroy_kernel(k);
@@ -380,7 +426,9 @@ impl Prefill {
         if let Some(i) = self.img {
             i.destroy(gpu);
         }
-        gpu.free(self.buf);
+        if !self.arena_alias {
+            gpu.free(self.buf);
+        }
         gpu.free(self.pstep);
         gpu.free(self.ple_emb);
     }

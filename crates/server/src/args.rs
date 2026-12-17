@@ -10,7 +10,7 @@ amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an O
       [--preload] [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|K | --no-suffix] [--shortlist 40960] [--prefill f16|dense|split]
       [--round-log FILE] [--alias NAME] [--temp N] [--top-p N] [--top-k N] [--presence-penalty N]
-      [--reasoning-budget N] [--no-tools-note] [--park 3] [--park-budget 4] [--host-cache-budget GIB]
+      [--reasoning-budget N] [--no-tools-note] [--park 3] [--park-budget 4] [--park-ckpt-keep 8] [--host-cache-budget GIB]
 
 Model and endpoint
   --model FILE         first shard of the model (…-00001-of-00002.gguf; the second lies beside it).
@@ -32,6 +32,9 @@ Model and endpoint
   --device INDEX|NAME  the card to open, by its index in --list-devices or a part of its name.
                        Default: the RDNA3 Radeon card with the most VRAM. Any other card is
                        opened as asked and is unverified
+  --vram-cap-mib MIB   simulate a card with only MIB MiB of VRAM (XT55): load-time sizing
+                       (weights spill, pool) behaves as on the smaller card. Default: the
+                       card's real size. Env fallback: AMD_ENGINE_VRAM_CAP_MIB
   --host-expert-layers N  experimental, store routed experts of the first N trunk layers in RAM
                           (0 to 40, default 0). GPU reads over PCIe can be much slower.
   --list-devices       print the cards the Vulkan loader offers, and exit
@@ -43,6 +46,8 @@ Model and endpoint
   --park N             conversations parked in host memory, 0 to 64 (3). Zero disables parking.
   --park-budget GIB    shared budget for parked conversations, 1 to 1024 GiB (4).
                        Free host memory can further limit parking.
+  --park-ckpt-keep N   checkpoints retained per parked conversation, newest first
+                       (protected resume points always kept); 0 to 64 (48 = no cap)
   --host-cache-budget GIB  cap all host KV and checkpoint buffers, including resident and spare
                        planes, 1 to 1024 GiB. By default only heap headroom limits these buffers.
                        Model pages, token IDs and other process memory are separate.
@@ -83,16 +88,17 @@ Environment
   AMD_ENGINE_NGRAM     optional host table, overridden by --ngram
   AMD_ENGINE_DEVICE    the card to open (see --device)
   PF_MAX_TOK           prompt tokens per prefill chunk, a multiple of 64 up to 2048.
-                       Default 2048 on RX 7900 XTX with f16 and enough VRAM, otherwise 1024.
+                       Default 2048 on RX 7900 XT/XTX with f16 and enough VRAM, otherwise 1024.
 
 The model is opened at start and loaded into VRAM by the first chat request (--preload: at start).
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 32] = [
-    "--ngram",
+const VALUES: [&str; 34] = [
     "--park",
     "--park-budget",
+    "--park-ckpt-keep",
+    "--vram-cap-mib",
     "--host-cache-budget",
     "--host-expert-layers",
     "--seqs",
@@ -113,6 +119,7 @@ const VALUES: [&str; 32] = [
     "--suffix",
     "--prefill",
     "--mmproj",
+    "--ngram",
     "--image-min-tokens",
     "--image-max-tokens",
     "--vision-reserve",

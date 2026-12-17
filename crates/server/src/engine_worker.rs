@@ -145,7 +145,26 @@ fn serve(
 ) -> Result<(), Failure> {
     let t_load = Instant::now();
     let g = Gpu::new().map_err(failure)?;
-    let (dw, _) = engine::weights::load_experts(&g, &w.model, opt.reserve, opt.host_expert_layers)
+    if let Some(cap) = gpu::vram_cap() {
+        eprintln!(
+            "engine: VRAM cap {} MiB: simulating a smaller card",
+            cap >> 20
+        );
+    }
+    // XT58: VRAM partitions come from the one budgeting module (hot ring from
+    // upstream seq_room in main.rs); the reserve is the larger of the user's
+    // floor and the computed total.
+    let budgets = engine::budget::Budgets::compute(
+        opt.ctx,
+        opt.hot,
+        opt.kv_q8,
+        Decoder::prefill_plan_bytes(opt.ctx),
+        engine::budget::moe_target_mib(),
+    );
+    let hot = opt.hot;
+    let slots = budgets.slots;
+    let reserve = opt.reserve.max(budgets.total());
+    let (dw, _) = engine::weights::load_experts(&g, &w.model, reserve, opt.host_expert_layers)
         .map_err(failure)?;
     let mut dec = match Decoder::with_seqs(
         &g,
@@ -190,6 +209,7 @@ fn serve(
     }
     let mut sess = Session::for_decoder(&dec);
     sess.set_park_budget(opt.park_budget);
+    sess.set_park_ckpt_keep(opt.park_ckpt_keep);
     let mut load_s = t_load.elapsed().as_secs_f64();
     let waited = next.is_some();
     // TODO B6: a log that cannot be opened is reported, not fatal
@@ -205,6 +225,21 @@ fn serve(
             // loaded at start (`preload`): no request's `load_ms`
             load_s = 0.0;
         }
+        let n_ring = dec.moe_cache_info().map_or(0, |x| x.3);
+        let gdn_mode = if std::env::var_os("PF_GDN_WMMA").is_some_and(|v| v == "1") {
+            "wmma"
+        } else {
+            "delta"
+        };
+        eprintln!(
+            "engine: ctx {} | kv {} (hot {}, slots {}) | prefill ring {} | gdn {}",
+            opt.ctx,
+            if opt.kv_q8 { "q8" } else { "f16" },
+            hot,
+            slots,
+            n_ring,
+            gdn_mode,
+        );
         // TODO B9: what the load allocated, per buffer class and heap, against the heap budgets
         for l in dec.memory_report(&dw).lines() {
             eprintln!("engine: {l}");

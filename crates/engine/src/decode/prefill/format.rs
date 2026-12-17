@@ -51,7 +51,11 @@ pub(super) fn configured_chunk() -> Option<u32> {
     })
 }
 
-/// The server selects a chunk at load. Standalone library users keep the 1,024-token baseline.
+/// The server selects a chunk at load (`select_server_chunk`); standalone library users
+/// keep the 1,024-token baseline. A non-destructive read: callers before the selection
+/// see the configured value or the baseline without locking the serving chunk — a frozen
+/// chunk during decoder construction (reserve sizing) made the auto-promotion in
+/// `select_server_chunk` unreachable on every server path (XT59).
 pub fn pf_max() -> u32 {
     SERVING
         .get()
@@ -138,4 +142,22 @@ pub(super) fn check_experiments(t: u64, split: bool, hot: u32, family: u64) -> g
 fn large_chunks_must_fit_ring_and_use_single_f16() {
     assert!(check_experiments(4096, false, 2048, u64::MAX).is_err());
     assert!(check_experiments(4096, true, 0, u64::MAX).is_err());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pf_max_does_not_lock_the_chunk() {
+        // XT59 regression: `pf_max()` must stay a non-destructive read so
+        // `select_server_chunk()` can still run the auto-promotion check at load.
+        // If this fails, the serving chunk got frozen before the server's selection point.
+        let v = pf_max();
+        assert!(
+            SERVING.get().is_none(),
+            "pf_max() locked the serving chunk (XT59 race is back)"
+        );
+        assert_eq!(v, configured_chunk().unwrap_or(1024));
+    }
 }
